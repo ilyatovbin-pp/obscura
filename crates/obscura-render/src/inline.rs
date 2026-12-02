@@ -106,14 +106,19 @@ pub(crate) fn text_may_need_emoji_font(text: &str) -> bool {
 /// DejaVu Sans, while `sans-serif`/Arial/Helvetica resolve to Liberation Sans.
 /// The first recognizable family wins, matching CSS fallback order.
 fn resolve_font_family(fam: Option<&str>) -> &'static str {
-    let Some(f) = fam else { return FAMILY };
+    // The initial `font-family` and an all-unknown stack (e.g. `Calibri` on a
+    // machine without it) fall back to the UA default font, which Chrome,
+    // Firefox and Safari all render as a serif (Times). We used the sans face,
+    // so unstyled text and most email bodies laid out ~8% wider than Chrome.
+    // (Same direction as upstream PR #763, extended to unknown-only stacks.)
+    let Some(f) = fam else { return SERIF_FAMILY };
     for tok in f.split(',') {
         if let Some(family) = bundled_family_for_css_token(tok) {
             return family;
         }
         // Unrecognized named webfont: keep scanning for a generic fallback.
     }
-    FAMILY
+    SERIF_FAMILY
 }
 
 #[cfg(feature = "paint")]
@@ -131,52 +136,44 @@ pub(crate) fn bundled_font_bytes(family: Option<&str>, bold: bool) -> &'static [
 }
 
 fn bundled_family_for_css_token(token: &str) -> Option<&'static str> {
-    let token = token
-        .trim()
+    let trimmed = token.trim();
+    let quoted = trimmed.starts_with('"') || trimmed.starts_with('\'');
+    let name = trimmed
         .trim_matches(|c| c == '"' || c == '\'')
         .trim()
         .to_ascii_lowercase();
-    if token.is_empty() {
+    if name.is_empty() {
         return None;
     }
-    if token == "system-ui" || token == "ui-sans-serif" {
-        return Some(SYSTEM_FAMILY);
+    // Generic families are keywords only when unquoted: Outlook's
+    // `font-family:"Calibri","sans-serif"` names a font called "sans-serif",
+    // which no machine has, so Chrome falls back to its serif default.
+    if !quoted {
+        match name.as_str() {
+            "serif" | "ui-serif" => return Some(SERIF_FAMILY),
+            "sans-serif" => return Some(FAMILY),
+            "monospace" | "ui-monospace" => return Some(MONO_FAMILY),
+            "system-ui" | "ui-sans-serif" => return Some(SYSTEM_FAMILY),
+            _ => {}
+        }
     }
-    if token == "monospace"
-        || token.contains("mono")
-        || token.contains("courier")
-        || token.contains("consol")
-        || token == "menlo"
-        || token == "monaco"
-        || token == "code"
-    {
-        return Some(MONO_FAMILY);
+    // Named families resolve only to fonts Chromium on this host actually has:
+    // the bundled Liberation / DejaVu faces and fontconfig's metric-compatible
+    // aliases for them. Chrome renders any other unavailable name (Verdana,
+    // Segoe UI, Roboto, Open Sans, ...) with the next family in the list or its
+    // serif default, so guessing a look-alike face made screenshots differ.
+    // Fonts loaded from --font-dir or @font-face are matched before this.
+    match name.as_str() {
+        "arial" | "helvetica" | "liberation sans" | "arimo" | "albany" | "albany amt" => Some(FAMILY),
+        "times new roman" | "times" | "liberation serif" | "tinos" | "thorndale" | "thorndale amt" => {
+            Some(SERIF_FAMILY)
+        }
+        "courier new" | "courier" | "liberation mono" | "cousine" | "cumberland" | "cumberland amt" => {
+            Some(MONO_FAMILY)
+        }
+        "dejavu sans" => Some(SYSTEM_FAMILY),
+        _ => None,
     }
-    if token == "serif"
-        || token == "georgia"
-        || token.contains("times")
-        || token == "cambria"
-        || token.contains("garamond")
-        || token.contains("liberation serif")
-        || token == "roman"
-    {
-        return Some(SERIF_FAMILY);
-    }
-    if token == "sans-serif"
-        || token.contains("sans")
-        || token == "arial"
-        || token == "helvetica"
-        || token == "helvetica neue"
-        || token == "-apple-system"
-        || token == "roboto"
-        || token == "segoe ui"
-        || token == "inter"
-        || token == "verdana"
-        || token == "tahoma"
-    {
-        return Some(FAMILY);
-    }
-    None
 }
 
 #[derive(Clone)]
@@ -192,7 +189,11 @@ struct LoadedFace {
     min_weight: u16,
     max_weight: u16,
     italic: bool,
+    /// fontdb width class, 1 (ultra-condensed) ..= 9 (ultra-expanded); 5 is normal.
+    stretch: u16,
 }
+
+const NORMAL_STRETCH: u16 = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct FaceMetrics {
@@ -298,10 +299,19 @@ fn load_font_directories(
     files.dedup();
     let mut ids = Vec::new();
     for path in files {
-        let Ok(data) = std::fs::read(path) else {
+        // Memory-map instead of reading: a system font directory is hundreds of
+        // MB (788 MB / 2,575 files on a Noto install), and `std::fs::read` copied
+        // all of it into every browser process. A read-only mapping only pages in
+        // the tables actually used, and the page cache shares them across
+        // processes. Font files are not expected to change while mapped.
+        let Ok(file) = std::fs::File::open(&path) else {
             continue;
         };
-        ids.extend(database.load_font_source(cosmic_text::fontdb::Source::Binary(Arc::new(data))));
+        // SAFETY: read-only mapping of a font file; see the note above.
+        let Ok(mapping) = (unsafe { memmap2::Mmap::map(&file) }) else {
+            continue;
+        };
+        ids.extend(database.load_font_source(cosmic_text::fontdb::Source::Binary(Arc::new(mapping))));
     }
     ids
 }
@@ -340,6 +350,7 @@ fn register_loaded_faces(
                 min_weight: weight.0,
                 max_weight: weight.1,
                 italic,
+                stretch: face.stretch.to_number(),
             });
         }
     }
@@ -485,7 +496,8 @@ fn resolve_loaded_font(
         for token in stack.split(',') {
             let name = token.trim().trim_matches(|c| c == '"' || c == '\'').trim();
             let family = loaded.get(&name.to_ascii_lowercase()).or_else(|| {
-                bundled_family_for_css_token(name)
+                // The raw token keeps its quotes: a quoted generic is a family name
+                bundled_family_for_css_token(token)
                     .and_then(|family| loaded.get(&family.to_ascii_lowercase()))
             });
             if let Some(resolved) = family
@@ -509,13 +521,27 @@ fn select_loaded_face(
     requested_weight: u16,
     requested_italic: bool,
 ) -> Option<ResolvedFont> {
-    let exact_style: Vec<_> = family
+    // CSS font matching narrows by font-stretch before style and weight. A
+    // system font directory files Condensed/SemiCondensed/Display cuts under the
+    // same typographic family (e.g. Noto Sans), so without this step whichever
+    // width loaded first won and `font-family: Noto Sans` rendered condensed.
+    let best_stretch = family
         .faces
         .iter()
+        .map(|face| face.stretch.abs_diff(NORMAL_STRETCH))
+        .min()?;
+    let same_width: Vec<_> = family
+        .faces
+        .iter()
+        .filter(|face| face.stretch.abs_diff(NORMAL_STRETCH) == best_stretch)
+        .collect();
+    let exact_style: Vec<_> = same_width
+        .iter()
+        .copied()
         .filter(|face| face.italic == requested_italic)
         .collect();
     let candidates: Vec<_> = if exact_style.is_empty() {
-        family.faces.iter().collect()
+        same_width
     } else {
         exact_style
     };
@@ -693,6 +719,17 @@ fn used_line_height_with_metrics(style: &LayoutStyle, metrics: FaceMetrics) -> f
 pub(crate) fn used_line_height(style: &LayoutStyle) -> f32 {
     let family = resolve_font_family(style.font_family.as_deref());
     used_line_height_with_metrics(style, bundled_face_metrics(family))
+}
+
+/// How far the block's strut reaches below the baseline: the fitted descent plus the lower share
+/// of the leading (Chromium gives the odd pixel to the bottom). A baseline-aligned image sits on the
+/// baseline, so this is the gap browsers leave under it.
+pub(crate) fn strut_depth_below_baseline(style: &LayoutStyle) -> f32 {
+    let family = resolve_font_family(style.font_family.as_deref());
+    let (ascent, descent) =
+        fitted_font_box_metrics(style.font_size.unwrap_or(16.0), bundled_face_metrics(family));
+    let leading = used_line_height(style) - ascent - descent;
+    (descent + leading - (leading / 2.0).floor()).max(0.0)
 }
 
 type ClipTextFill = (f32, Vec<([u8; 4], Option<f32>)>);
@@ -963,7 +1000,17 @@ struct ShapeTemplate {
     line_height_bits: u32,
     wrap: Wrap,
     attrs: SpanAttrs,
+    bidi_level: Option<cosmic_text::unicode_bidi::Level>,
+    glyph_line_height: Option<u32>,
     buffer: Buffer,
+}
+
+/// Strong right-to-left scripts (Hebrew, Arabic, Syriac, Thaana, NKo, ... and their presentation forms).
+fn has_rtl_chars(text: &str) -> bool {
+    text.chars().any(|c| {
+        matches!(c, '\u{0590}'..='\u{08FF}' | '\u{FB1D}'..='\u{FDFF}' | '\u{FE70}'..='\u{FEFF}'
+            | '\u{10800}'..='\u{10FFF}' | '\u{1E800}'..='\u{1EFFF}')
+    })
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -1632,6 +1679,9 @@ impl TextEngine {
         );
         let ctx = base_span_ctx(base, font, &mut collector);
         let line_height = ctx.line_height;
+        let children = tree.children(id);
+        let strut = root_strut_applies(tree, &children);
+        let empty_floor = empty_inline_line_floor(tree, &children, styles);
         let mut spans: Vec<(String, SpanAttrs)> = Vec::new();
         collect_spans(
             tree,
@@ -1645,6 +1695,8 @@ impl TextEngine {
         self.push_shaped_item(
             base,
             line_height,
+            strut,
+            empty_floor,
             spans,
             collector.clip_fills,
             collector.owner_ranges,
@@ -1701,6 +1753,8 @@ impl TextEngine {
         let index = self.push_shaped_item(
             base,
             line_height,
+            root_strut_applies(tree, run),
+            empty_inline_line_floor(tree, run, styles),
             spans,
             collector.clip_fills,
             collector.owner_ranges,
@@ -1763,6 +1817,8 @@ impl TextEngine {
         self.push_shaped_item(
             style,
             line_height,
+            true,
+            0.0,
             spans,
             collector.clip_fills,
             collector.owner_ranges,
@@ -1778,6 +1834,8 @@ impl TextEngine {
         &mut self,
         base: &LayoutStyle,
         line_h: f32,
+        strut: bool,
+        empty_floor: f32,
         mut spans: Vec<(String, SpanAttrs)>,
         clip_fills: Vec<ClipTextFill>,
         mut owner_ranges: Vec<OwnerTextRange>,
@@ -1865,12 +1923,14 @@ impl TextEngine {
         }
         let forced_lines =
             forced_breaks + usize::from(forced_breaks > 0 && visible_after_last_break);
-        let forced_lines = if owner_boxes.is_empty() {
+        // The root inline box's strut makes a line with inline boxes at least the block's line
+        // height, except in quirks mode when no text sits directly in the block.
+        let forced_lines = if owner_boxes.is_empty() || !strut {
             forced_lines
         } else {
             forced_lines.max(1)
         };
-        let forced_min_height = forced_lines as f32 * line_h.max(1.0);
+        let forced_min_height = (forced_lines as f32 * line_h.max(1.0)).max(empty_floor);
         // cosmic-text asserts (an uncatchable process abort) if font size OR
         // line height is 0. `font-size:0` is a common whitespace-collapse trick
         // and drives both to 0, so floor both at 1px here. The glyphs stay
@@ -1883,6 +1943,22 @@ impl TextEngine {
             && boundary_events.is_empty()
             && text_len <= SHAPE_TEMPLATE_TEXT_LIMIT
             && spans.len() == 1;
+        // The paragraph base direction comes from CSS `direction`, as in browsers; cosmic-text
+        // would otherwise take it from the first strong character, so an `ltr` line starting
+        // with Arabic or Hebrew was laid out right-to-left. Only set it where it can matter, so
+        // plain LTR text keeps the cheaper default.
+        let rtl_direction = base.direction == Some(taffy::Direction::Rtl);
+        let bidi_level = (rtl_direction || spans.iter().any(|(text, _)| has_rtl_chars(text))).then(|| {
+            if rtl_direction {
+                cosmic_text::unicode_bidi::Level::rtl()
+            } else {
+                cosmic_text::unicode_bidi::Level::ltr()
+            }
+        });
+        // `line-height: normal` sizes each line box to the fonts its glyphs use (a line that falls
+        // back to Noto CJK is 24px at 16px, not the primary font's 18px), as in browsers.
+        let glyph_line_height = matches!(base.line_height, None | Some(crate::LineHeight::Normal))
+            .then_some(line_h.max(1.0));
         let template_text = cacheable_template.then(|| spans[0].0.as_str());
         let cached_buffer = template_text.and_then(|text| {
             self.shape_templates.get(text).and_then(|templates| {
@@ -1890,7 +1966,9 @@ impl TextEngine {
                     (template.font_size_bits == metrics.font_size.to_bits()
                         && template.line_height_bits == metrics.line_height.to_bits()
                         && template.wrap == layout_wrap
-                        && template.attrs == spans[0].1)
+                        && template.attrs == spans[0].1
+                        && template.bidi_level == bidi_level
+                        && template.glyph_line_height == glyph_line_height.map(f32::to_bits))
                         .then(|| template.buffer.clone())
                 })
             })
@@ -1955,6 +2033,12 @@ impl TextEngine {
                 Shaping::Advanced,
                 None,
             );
+            if bidi_level.is_some() || glyph_line_height.is_some() {
+                for line in buffer.lines.iter_mut() {
+                    line.set_bidi_level(bidi_level);
+                    line.set_line_height_from_glyphs(glyph_line_height);
+                }
+            }
             if let Some(text) = template_text {
                 if self.shape_template_count < SHAPE_TEMPLATE_LIMIT {
                     self.shape_templates
@@ -1965,6 +2049,8 @@ impl TextEngine {
                             line_height_bits: metrics.line_height.to_bits(),
                             wrap: layout_wrap,
                             attrs: spans[0].1.clone(),
+                            bidi_level,
+                            glyph_line_height: glyph_line_height.map(f32::to_bits),
                             buffer: buffer.clone(),
                         });
                     self.shape_template_count += 1;
@@ -1997,10 +2083,14 @@ impl TextEngine {
             marker
         });
 
-        let align = match base.text_align {
+        // Always set a physical alignment: left unset, cosmic-text aligns each
+        // paragraph by the bidi class of its first strong character, so Hebrew
+        // text without `dir` was right-aligned and Latin text inside `dir=rtl`
+        // was left-aligned (Chrome does the opposite in both cases).
+        let align = match base.physical_text_align() {
             Some(taffy::AlignItems::CENTER) => Some(Align::Center),
-            Some(taffy::AlignItems::FLEX_END) => Some(Align::End),
-            _ => None,
+            Some(taffy::AlignItems::FLEX_END) => Some(Align::Right),
+            _ => Some(Align::Left),
         };
         if let Some(a) = align {
             for line in buffer.lines.iter_mut() {
@@ -3200,6 +3290,49 @@ fn line_advance_before_text(
 }
 
 /// Total shaped size of a buffer: widest line, and the bottom of the last line.
+/// Whether the block's own strut (its font's line height) counts toward its line boxes. In quirks
+/// mode browsers ignore it unless the block holds non-blank text directly (the "line height
+/// calculation quirk"); every document parsed without a doctype, which includes most HTML email, is
+/// in quirks mode.
+fn root_strut_applies(tree: &DomTree, children: &[NodeId]) -> bool {
+    !tree.is_quirks()
+        || children.iter().any(|&cid| {
+            tree.borrow_node(cid).is_some_and(|node| {
+                matches!(&node.data, obscura_dom::tree::NodeData::Text { contents }
+                    if !contents.chars().all(|ch| ch.is_ascii_whitespace()))
+            })
+        })
+}
+
+/// Standards mode: an inline box with no text still contributes its line height to its line
+/// (`<span style='font-size:18pt'></span>` grows the line), unlike in quirks mode. The shaped buffer
+/// has no glyphs for such a box, so its tallest line height becomes a floor for the item.
+fn empty_inline_line_floor(
+    tree: &DomTree,
+    nodes: &[NodeId],
+    styles: &std::collections::HashMap<NodeId, LayoutStyle>,
+) -> f32 {
+    if tree.is_quirks() {
+        return 0.0;
+    }
+    let mut floor = 0.0f32;
+    for &node in nodes {
+        for id in std::iter::once(node).chain(tree.descendants(node)) {
+            let Some(style) = styles.get(&id) else { continue };
+            let is_box = tree.borrow_node(id).is_some_and(|n| {
+                n.as_element().is_some_and(|element| element.local.as_ref() != "br")
+            });
+            if is_box
+                && style.display == crate::Display::Inline
+                && tree.text_content(id).chars().all(char::is_whitespace)
+            {
+                floor = floor.max(used_line_height(style));
+            }
+        }
+    }
+    floor
+}
+
 fn buffer_size(item: &InlineItem) -> (f32, f32, bool) {
     let mut w = 0.0f32;
     let mut h = 0.0f32;
@@ -4597,11 +4730,16 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink(&root, nested.join("cycle")).unwrap();
 
-        assert!(configure_font_directories(vec![root.clone()]));
-        let engine = TextEngine::new();
+        // The process-wide configuration only applies before any test builds the shared font
+        // database, so exercise the directory walk on a fresh database instead.
+        let mut database = cosmic_text::fontdb::Database::new();
+        let loaded = load_font_directories(&mut database, &[root.clone()]);
         std::fs::remove_dir_all(&root).unwrap();
 
-        assert!(engine.loaded_families.contains_key("obscura vf test"));
+        assert_eq!(loaded.len(), 1, "one font file; the .txt and the symlink cycle are skipped");
+        assert!(database
+            .faces()
+            .any(|face| face.families.iter().any(|(name, _)| name.eq_ignore_ascii_case("obscura vf test"))));
     }
 
     #[test]
@@ -4971,6 +5109,46 @@ mod tests {
     }
 
     #[test]
+    fn family_selection_prefers_normal_width_over_condensed_cuts() {
+        let face = |name: &str, stretch: u16| LoadedFace {
+            name: Arc::from(name),
+            font_id: None,
+            metrics: bundled_face_metrics(FAMILY),
+            min_weight: 400,
+            max_weight: 400,
+            italic: false,
+            stretch,
+        };
+        // A font directory loads Noto Sans Condensed before Noto Sans; both
+        // declare the typographic family "Noto Sans".
+        let family = LoadedFamily {
+            faces: vec![face("Noto Sans Condensed", 3), face("Noto Sans SemiCondensed", 4), face("Noto Sans", 5)],
+        };
+        let resolved = select_loaded_face(&family, 400, false).unwrap();
+        assert_eq!(resolved.family.as_ref(), "Noto Sans");
+        // A family that only ships a condensed cut still resolves to it.
+        let only_condensed = LoadedFamily { faces: vec![face("Narrow", 3)] };
+        assert_eq!(select_loaded_face(&only_condensed, 400, false).unwrap().family.as_ref(), "Narrow");
+    }
+
+    #[test]
+    fn unset_and_unknown_font_families_fall_back_to_serif_like_chrome() {
+        assert_eq!(resolve_font_family(None), SERIF_FAMILY);
+        assert_eq!(resolve_font_family(Some("Calibri")), SERIF_FAMILY);
+        assert_eq!(resolve_font_family(Some("'No Such Font', \"Other\"")), SERIF_FAMILY);
+        // A generic later in the stack still wins over the default.
+        assert_eq!(resolve_font_family(Some("Calibri, sans-serif")), FAMILY);
+        assert_eq!(resolve_font_family(Some("Arial")), FAMILY);
+        // Quoted generics are family names (Outlook's `"Calibri","sans-serif"`)
+        assert_eq!(resolve_font_family(Some("\"Calibri\",\"sans-serif\"")), SERIF_FAMILY);
+        // Only fonts Chrome has resolve by name; others fall through like in Chrome
+        assert_eq!(resolve_font_family(Some("Verdana, Segoe UI, Roboto")), SERIF_FAMILY);
+        assert_eq!(resolve_font_family(Some("Helvetica Neue, Helvetica")), FAMILY);
+        assert_eq!(resolve_font_family(Some("'Courier New'")), MONO_FAMILY);
+        assert_eq!(resolve_font_family(Some("-apple-system, system-ui")), SYSTEM_FAMILY);
+    }
+
+    #[test]
     fn declared_family_selects_a_face_with_a_different_internal_name() {
         let family = LoadedFamily {
             faces: vec![
@@ -4981,6 +5159,7 @@ mod tests {
                     min_weight: 400,
                     max_weight: 400,
                     italic: false,
+                    stretch: NORMAL_STRETCH,
                 },
                 LoadedFace {
                     name: Arc::from("Poppins Medium"),
@@ -4989,6 +5168,7 @@ mod tests {
                     min_weight: 500,
                     max_weight: 500,
                     italic: false,
+                    stretch: NORMAL_STRETCH,
                 },
                 LoadedFace {
                     name: Arc::from("Poppins"),
@@ -4997,6 +5177,7 @@ mod tests {
                     min_weight: 700,
                     max_weight: 700,
                     italic: false,
+                    stretch: NORMAL_STRETCH,
                 },
             ],
         };
@@ -5040,6 +5221,7 @@ mod tests {
                     min_weight: 100,
                     max_weight: 900,
                     italic: false,
+                    stretch: NORMAL_STRETCH,
                 }],
             },
         );
@@ -5142,6 +5324,7 @@ mod tests {
                     min_weight: 100,
                     max_weight: 900,
                     italic: false,
+                    stretch: NORMAL_STRETCH,
                 }],
             },
         )]);

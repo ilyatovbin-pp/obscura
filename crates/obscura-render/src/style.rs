@@ -21,6 +21,28 @@ pub fn compute_style(tag: &str, inline_css: Option<&str>) -> LayoutStyle {
     style
 }
 
+/// HTML element names (WHATWG index, plus obsolete ones browsers still style) and the
+/// SVG/MathML roots. Anything else is an unknown or custom element.
+fn is_known_html_element(tag: &str) -> bool {
+    matches!(
+        tag,
+        "a" | "abbr" | "acronym" | "address" | "applet" | "area" | "article" | "aside" | "audio" | "b" | "base"
+            | "basefont" | "bdi" | "bdo" | "bgsound" | "big" | "blink" | "blockquote" | "body" | "br" | "button"
+            | "canvas" | "caption" | "center" | "cite" | "code" | "col" | "colgroup" | "data" | "datalist" | "dd"
+            | "del" | "details" | "dfn" | "dialog" | "dir" | "div" | "dl" | "dt" | "em" | "embed" | "fieldset"
+            | "figcaption" | "figure" | "font" | "footer" | "form" | "frame" | "frameset" | "h1" | "h2" | "h3"
+            | "h4" | "h5" | "h6" | "head" | "header" | "hgroup" | "hr" | "html" | "i" | "iframe" | "image"
+            | "img" | "input" | "ins" | "isindex" | "kbd" | "keygen" | "label" | "legend" | "li" | "link"
+            | "listing" | "main" | "map" | "mark" | "marquee" | "menu" | "menuitem" | "meta" | "meter" | "nav"
+            | "nobr" | "noembed" | "noframes" | "noscript" | "object" | "ol" | "optgroup" | "option" | "output"
+            | "p" | "param" | "picture" | "plaintext" | "pre" | "progress" | "q" | "rb" | "rp" | "rt" | "rtc"
+            | "ruby" | "s" | "samp" | "script" | "search" | "section" | "select" | "slot" | "small" | "source"
+            | "spacer" | "span" | "strike" | "strong" | "style" | "sub" | "summary" | "sup" | "table" | "tbody"
+            | "td" | "template" | "textarea" | "tfoot" | "th" | "thead" | "time" | "title" | "tr" | "track"
+            | "tt" | "u" | "ul" | "var" | "video" | "wbr" | "xmp" | "svg" | "math"
+    )
+}
+
 /// Built-in UA defaults. Inline elements currently map to block layout; real
 /// inline/text layout arrives with the text/paint phase.
 pub fn ua_style(tag: &str) -> LayoutStyle {
@@ -41,6 +63,11 @@ pub fn ua_style(tag: &str) -> LayoutStyle {
         | "del" | "ins" | "tt" | "big" | "bdi" | "bdo" | "br" | "wbr" | "data" | "output"
         | "label" | "ruby" | "rt" | "rp" | "picture" => Display::Inline,
         "tr" => Display::Flex,
+        // Unknown and custom elements have no UA rule, so they keep CSS's initial
+        // `display: inline` in browsers. Email bodies are full of them: a header line
+        // like `Message-ID: <abc@mail.example>` parses `<abc@mail.example>` as an
+        // element, and as a block it forced a line break inside every such line.
+        _ if !is_known_html_element(tag) => Display::Inline,
         _ => Display::Block,
     };
     if tag == "slot" {
@@ -156,6 +183,10 @@ pub fn ua_style(tag: &str) -> LayoutStyle {
     } else if tag == "a" {
         style.color = Some([0, 0, 238, 255]); // blue
         style.underline = Some(true); // UA default: links are underlined
+    } else if tag == "u" || tag == "ins" {
+        style.underline = Some(true);
+    } else if tag == "s" || tag == "strike" || tag == "del" {
+        style.line_through = Some(true);
     } else if tag == "iframe" {
         // HTML's UA sheet gives frames a two-pixel inset border. The paint
         // and geometry models share the same four-side used state.
@@ -167,6 +198,22 @@ pub fn ua_style(tag: &str) -> LayoutStyle {
         };
         style.border_model.specified_widths = crate::Sides::all(2.0);
         style.border_model.styles = crate::Sides::all(crate::BorderStyle::Inset);
+    } else if tag == "hr" {
+        // HTML's UA sheet: `hr { display:block; margin-block:0.5em; margin-inline:auto;
+        // border-style:inset; border-width:1px; color:gray }`. Without it an <hr> had no
+        // size, so the rule vanished and every block below it moved up 2px + 2 margins
+        // (email previews put an <hr> between the header table and the body).
+        style.margin_relative[0] = Some(crate::Dimension::Em(0.5));
+        style.margin_relative[2] = Some(crate::Dimension::Em(0.5));
+        style.border = Edges {
+            top: 1.0,
+            right: 1.0,
+            bottom: 1.0,
+            left: 1.0,
+        };
+        style.border_model.specified_widths = crate::Sides::all(1.0);
+        style.border_model.styles = crate::Sides::all(crate::BorderStyle::Inset);
+        style.border_model.colors = crate::Sides::all(Some([128, 128, 128, 255]));
     } else if tag == "button" {
         // HTML buttons are inline-block controls whose anonymous inner
         // content is centered by the browser UA sheet. Keep the atomic outer
@@ -175,6 +222,9 @@ pub fn ua_style(tag: &str) -> LayoutStyle {
         style.display = Display::Inline;
         style.is_inline_block = true;
         style.text_align = Some(taffy::AlignItems::CENTER);
+        // Like <input>/<select>: Chromium's control font is a sans face, not
+        // the page's (serif) default font.
+        style.font_family = Some("arial".to_string());
         style.box_sizing = crate::BoxSizing::BorderBox;
         // Chromium's native button content box keeps one pixel of block-axis
         // and six pixels of inline-axis padding. Framework resets commonly
@@ -1335,15 +1385,25 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
         // deliberately separate from flex/grid `align-items`, which positions
         // child boxes rather than text inside them.
         "text-align" => match value {
-            "right" | "end" => {
+            "right" => {
                 style.text_align = Some(taffy::AlignItems::FLEX_END);
+                style.legacy_center = false;
+            }
+            // Logical keywords stay logical until `direction` is known; see
+            // `LayoutStyle::physical_text_align`.
+            "start" => {
+                style.text_align = Some(taffy::AlignItems::START);
+                style.legacy_center = false;
+            }
+            "end" => {
+                style.text_align = Some(taffy::AlignItems::END);
                 style.legacy_center = false;
             }
             "center" => {
                 style.text_align = Some(taffy::AlignItems::CENTER);
                 style.legacy_center = false;
             }
-            "left" | "start" | "justify" => {
+            "left" | "justify" => {
                 style.text_align = Some(taffy::AlignItems::FLEX_START);
                 style.legacy_center = false;
             }
@@ -6696,10 +6756,37 @@ fn contextual_atom(value: &str, context: &LengthContext) -> Option<f32> {
     if let Some(value) = lower.strip_suffix("px").and_then(parse) {
         return Some(value);
     }
-    if let Some(value) = lower.strip_suffix("pt").and_then(parse) {
-        return Some(value * 1.333);
+    if let Some(value) = absolute_length_px(&lower) {
+        return Some(value);
     }
     parse(&lower)
+}
+
+/// CSS absolute length units in px, with the exact CSS Values ratios:
+/// 1in = 96px = 2.54cm = 25.4mm = 101.6Q = 72pt = 6pc. Outlook/Word email HTML
+/// sizes tables and images in `in` and `pt`; only `px` and an approximate
+/// `pt` (1.333) were understood, so `width:.49in` images rendered at natural
+/// size and stretched their tables.
+pub(crate) fn absolute_length_px(value: &str) -> Option<f32> {
+    let lower = value.trim().to_ascii_lowercase();
+    let (number, factor) = [
+        ("px", 1.0),
+        ("pt", 96.0 / 72.0),
+        ("pc", 16.0),
+        ("in", 96.0),
+        ("cm", 96.0 / 2.54),
+        ("mm", 96.0 / 25.4),
+        ("q", 96.0 / 101.6),
+    ]
+    .iter()
+    .find_map(|(unit, factor)| lower.strip_suffix(unit).map(|number| (number, *factor)))?;
+    let number = number.trim();
+    // `vmin`/`vmax` end in "in"/"x" too; only a plain number may precede the unit
+    if number.is_empty() || !number.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E')) {
+        return None;
+    }
+    let px = number.parse::<f32>().ok()? * factor;
+    px.is_finite().then_some(px)
 }
 
 fn eval_contextual_calc(expr: &str, context: &LengthContext) -> Option<f32> {
@@ -7540,8 +7627,8 @@ fn dimension_value(tok: &str) -> crate::Dimension {
     if let Some(v) = lower.strip_suffix("px").and_then(parse) {
         return Dimension::Px(v);
     }
-    if let Some(v) = lower.strip_suffix("pt").and_then(parse) {
-        return Dimension::Px(v * 1.333);
+    if let Some(v) = absolute_length_px(&lower) {
+        return Dimension::Px(v);
     }
     // CSS lengths accept a unitless number only when it is zero. Treating
     // arbitrary numbers as pixels changes invalid declarations into tiny
@@ -7785,11 +7872,8 @@ fn px_value(tok: &str) -> Option<f32> {
     let mut n = tok;
     let mut scale = 1.0;
 
-    if n.ends_with("px") {
-        n = &n[..n.len() - 2];
-    } else if n.ends_with("pt") {
-        n = &n[..n.len() - 2];
-        scale = 1.333; // 1pt ≈ 1.333px
+    if let Some(px) = absolute_length_px(n) {
+        return Some(px);
     } else if n.ends_with("em") || n.ends_with("rem") {
         n = n.trim_end_matches(|c: char| c.is_ascii_alphabetic());
         scale = 16.0; // 1em = 16px

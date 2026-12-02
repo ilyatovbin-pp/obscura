@@ -94,3 +94,67 @@ fn supports_accepts_the_implemented_text_decoration_lines() {
     let result = render("<span>MMMM</span><style>@supports (text-decoration-line: overline line-through) {span{text-decoration:overline line-through}}</style>");
     assert_eq!(result.data(), decorated("overline line-through").data());
 }
+
+#[test]
+fn u_ins_s_strike_del_have_their_ua_text_decoration() {
+    let underline = decorated("underline");
+    let strike = decorated("line-through");
+    for tag in ["u", "ins"] {
+        assert!(render(&format!("<{tag}>MMMM</{tag}>")).data() == underline.data(), "{tag}");
+    }
+    for tag in ["s", "strike", "del"] {
+        assert!(render(&format!("<{tag}>MMMM</{tag}>")).data() == strike.data(), "{tag}");
+    }
+    assert!(render("<u style='text-decoration:none'>MMMM</u>").data() == decorated("none").data());
+}
+
+/// A shared 1px collapsed border paints as one crisp line on the pixel grid, not two half lines.
+#[test]
+fn collapsed_table_borders_paint_one_crisp_shared_line() {
+    let tree = parse_html(
+        "<html><body style='margin:0;background:#fff'>\
+         <table style='border-collapse:collapse;font:16px serif'><tr><td style='border:1px solid #000'>&nbsp;</td><td style='border:1px solid #000'>&nbsp;</td></tr></table></body></html>",
+    );
+    let pix = paint_dom(&tree, (60.0, 40.0), None).unwrap();
+    let red = |x: u32, y: u32| pix.pixel(x, y).unwrap().red();
+    let row: Vec<u8> = (0..16).map(|x| red(x, 10)).collect();
+    assert_eq!(row, [0, 255, 255, 255, 255, 255, 255, 0, 255, 255, 255, 255, 255, 255, 0, 255]);
+    assert_eq!((red(5, 0), red(5, 1)), (0, 255));
+}
+
+/// A failed `<img>` without alt takes Chrome's 16x16 broken-image box; `alt=""` takes none.
+#[test]
+fn failed_images_take_the_broken_image_box() {
+    let first_red_row = |img: &str| {
+        let tree = parse_html(&format!(
+            "<html><body style='margin:0;background:#fff'><div>{img}</div><div style='background:red;height:4px'></div></body></html>"
+        ));
+        let pix = paint_dom(&tree, (60.0, 60.0), None).unwrap();
+        (0..60).find(|&y| { let p = pix.pixel(30, y).unwrap(); p.red() == 255 && p.green() == 0 })
+    };
+    assert_eq!(first_red_row("<img src='http://127.0.0.1:1/x.png'>"), Some(16));
+    assert_eq!(first_red_row("<img src='http://127.0.0.1:1/x.png' alt=''>"), Some(0));
+}
+
+/// Failed images paint like Chrome: a silver 1px frame with the broken-image icon at (2,2) when
+/// sized, the bare icon when not.
+#[test]
+fn failed_images_paint_chrome_broken_image_icon() {
+    let paint = |img: &str| {
+        let tree = parse_html(&format!("<html><body style='margin:0;background:#fff'>{img}</body></html>"));
+        paint_dom(&tree, (80.0, 60.0), None).unwrap()
+    };
+    let rgb = |pix: &tiny_skia::Pixmap, x: u32, y: u32| {
+        let p = pix.pixel(x, y).unwrap();
+        (p.red(), p.green(), p.blue())
+    };
+    let sized = paint("<img src='http://127.0.0.1:1/x.png' width=60 height=40>");
+    assert_eq!(rgb(&sized, 0, 0), (192, 192, 192));
+    assert_eq!(rgb(&sized, 59, 39), (192, 192, 192));
+    assert_eq!(rgb(&sized, 30, 30), (255, 255, 255));
+    assert_eq!(rgb(&sized, 61, 10), (255, 255, 255));
+    assert_ne!(rgb(&sized, 3, 3), (255, 255, 255), "icon inside the frame");
+    let bare = paint("<img src='http://127.0.0.1:1/x.png'>");
+    assert_ne!(rgb(&bare, 1, 1), (255, 255, 255), "icon at the origin");
+    assert_eq!(rgb(&bare, 20, 5), (255, 255, 255));
+}

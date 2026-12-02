@@ -258,6 +258,16 @@ pub fn detect_encoding<'a>(
     if let Some(enc) = sniff_meta_charset(bytes) {
         return (enc, "meta-charset");
     }
+    // Undeclared HTML that is not valid UTF-8: like Chrome (CED) and Firefox
+    // (chardetng), guess the legacy encoding from the bytes instead of decoding
+    // as UTF-8, which turns e.g. undeclared KOI8-R / EUC-KR mail into U+FFFD.
+    // Valid UTF-8 and non-HTML resources keep the UTF-8 default.
+    let is_html = content_type_header.map_or(true, |ct| ct.to_ascii_lowercase().contains("html"));
+    if is_html && Encoding::for_bom(bytes).is_none() && std::str::from_utf8(bytes).is_err() {
+        let mut detector = chardetng::EncodingDetector::new();
+        detector.feed(bytes, true);
+        return (detector.guess(None, true), "detected");
+    }
     (UTF_8, "default-utf8")
 }
 
@@ -449,6 +459,33 @@ fn sniff_meta_charset(bytes: &[u8]) -> Option<&'static Encoding> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn undeclared_legacy_html_is_detected_instead_of_decoded_as_utf8() {
+        // Undeclared KOI8-R and EUC-KR mail bodies (no header charset, no <meta>):
+        // these rendered as U+FFFD while Chrome detected the encoding.
+        let (koi8, _, _) = encoding_rs::KOI8_R.encode("<p>Что лучше Android или iOS? Весьма удручён тем, что потратил 10 минут</p>");
+        let (euc_kr, _, _) = encoding_rs::EUC_KR.encode("<h1>중요한 공지사항입니다</h1><p>보안을 위해 아래 링크에서 확인해 주세요.</p>");
+        // chardetng may name the KOI8-U superset for Russian text; both decode it
+        // identically, so the decoded text is what matters.
+        for (bytes, text) in [(&koi8[..], "удручён тем, что потратил"), (&euc_kr[..], "보안을 위해 아래 링크에서")] {
+            assert_eq!(detect_encoding(bytes, Some("text/html")).1, "detected");
+            assert_eq!(detect_encoding(bytes, Some("text/html")).0, detect_encoding(bytes, None).0);
+            let decoded = decode_response(bytes, Some("text/html"));
+            assert!(decoded.contains(text) && !decoded.contains('\u{FFFD}'), "{decoded}");
+        }
+    }
+
+    #[test]
+    fn declared_valid_utf8_and_non_html_keep_their_encoding() {
+        let (koi8, _, _) = encoding_rs::KOI8_R.encode("<p>Привет мир, как дела</p>");
+        // A declaration always wins over detection.
+        assert_eq!(detect_encoding(&koi8, Some("text/html; charset=windows-1251")).0, encoding_rs::WINDOWS_1251);
+        // Valid UTF-8 stays UTF-8.
+        assert_eq!(detect_encoding("<p>Привет</p>".as_bytes(), Some("text/html")), (UTF_8, "default-utf8"));
+        // Detection is for documents only; other resources keep the UTF-8 default.
+        assert_eq!(detect_encoding(&koi8, Some("application/json")), (UTF_8, "default-utf8"));
+    }
 
     #[test]
     fn devtools_response_text_matches_chromium_mime_and_charset_boundaries() {

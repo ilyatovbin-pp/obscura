@@ -14,6 +14,18 @@ use taffy::prelude::*;
 
 use crate::{Rect, to_taffy_style};
 
+/// CSS white space (space, tab, line feed, carriage return, form feed). Unlike
+/// `char::is_whitespace` / `str::trim` this excludes U+00A0: a no-break space is
+/// content, so Outlook's blank line `<p><o:p>&nbsp;</o:p></p>` is one line tall.
+fn is_css_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{000C}')
+}
+
+/// True when `text` is only collapsible CSS white space (see [`is_css_space`]).
+fn css_blank(text: &str) -> bool {
+    text.chars().all(is_css_space)
+}
+
 pub(crate) fn initial_containing_block(viewport: (f32, f32), root_gutters: u8) -> Rect {
     // Classic stable gutters reduce percentage bases, while vw/media queries
     // retain the full viewport. Both edges also shift the layout origin.
@@ -2455,7 +2467,34 @@ fn legacy_font_size_hint(value: &str) -> Option<&'static str> {
 
 /// Apply HTML presentational attributes at their cascade origin: above the UA
 /// defaults, but below every author stylesheet and style attribute.
+/// The `border` attribute of a `<table>`: an empty or non-numeric value means 1,
+/// `0` means none (HTML's table border presentational hint).
+fn table_border_attribute(node: &obscura_dom::tree::Node) -> Option<f32> {
+    let value = node.get_attribute("border")?.trim();
+    let digits: String = value.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let width = if digits.is_empty() { 1.0 } else { digits.parse::<f32>().ok()? };
+    (width > 0.0).then_some(width)
+}
+
+/// The border width hint of the nearest ancestor `<table>`, which gives its cells a 1px inset border.
+fn ancestor_table_border(tree: &obscura_dom::tree::DomTree, mut node: Option<obscura_dom::tree::NodeId>) -> Option<f32> {
+    while let Some(id) = node {
+        let parent = tree.borrow_node(id)?;
+        if parent.as_element().is_some_and(|elem| elem.local.as_ref() == "table") {
+            return table_border_attribute(&parent);
+        }
+        node = parent.parent;
+    }
+    None
+}
+
 fn apply_presentational_hints(node: &obscura_dom::tree::Node, style: &mut crate::LayoutStyle) {
+    if node.as_element().is_some_and(|elem| elem.local.as_ref() == "table") {
+        if let Some(width) = table_border_attribute(node) {
+            // HTML: table[border] { border-width: <n>px; border-style: outset; border-color: gray }
+            crate::style::apply_inline(style, &format!("border: {width}px outset gray"));
+        }
+    }
     if node.as_element().is_some_and(|name| {
         name.local.as_ref() == "font" && name.ns.as_ref() == "http://www.w3.org/1999/xhtml"
     }) {
@@ -2749,6 +2788,10 @@ fn cascade_node_style(
                     _ => Some(crate::ListStyle::Square),
                 };
             }
+        }
+        if matches!(elem.local.as_ref(), "td" | "th") && ancestor_table_border(tree, node.parent).is_some() {
+            // HTML: cells of a table with a border hint get `1px inset gray`
+            crate::style::apply_inline(&mut style, "border: 1px inset gray");
         }
         if matches!(elem.local.as_ref(), "td" | "th") {
             if let Some(padding) = inherited_cell_padding {
@@ -6574,6 +6617,7 @@ fn layout_dom_once(
         // effective spacing to the legacy flex fallback after the computed
         // top-down values are known.
         propagate_border_spacing(tree, &mut styles);
+        resolve_collapsed_table_borders(tree, &mut styles);
 
         // Resolve native form-control intrinsic border-box geometry after
         // inheritance and author cascading. Text-like inputs use the HTML
@@ -7961,6 +8005,8 @@ fn layout_dom_once(
         }
     }
 
+    synthesize_flattened_inline_rects(tree, &mut rects, &text_runs, &styles, &mut inline_fragments);
+
     let generated_boxes = ifc_items
         .generated
         .iter()
@@ -7999,6 +8045,158 @@ fn layout_dom_once(
         query_stats,
         cascade_time,
     )
+}
+
+/// Flattened inline wrappers (see `is_flattenable_inline`) own no Taffy box,
+/// so layout records no rect for them. Synthesize their geometry from their
+/// rendered descendants, one fragment per line, so `getBoundingClientRect`,
+/// `getClientRects`, and hit-testing see the wrapper where its content
+/// actually is. Runs after all other geometry is final.
+fn synthesize_flattened_inline_rects(
+    tree: &DomTree,
+    rects: &mut HashMap<NodeId, Rect>,
+    text_runs: &HashMap<NodeId, Vec<(Rect, String)>>,
+    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    inline_fragments: &mut HashMap<NodeId, Vec<Rect>>,
+) {
+    // Iterative so that deeply nested inline wrappers, which a recursive walk
+    // would have to bound by depth, are limited only by a node budget the way
+    // descendants() in tree.rs is.
+    fn gather(
+        tree: &DomTree,
+        id: NodeId,
+        rects: &HashMap<NodeId, Rect>,
+        text_runs: &HashMap<NodeId, Vec<(Rect, String)>>,
+        styles: &HashMap<NodeId, crate::LayoutStyle>,
+        fragments: &HashMap<NodeId, Vec<Rect>>,
+        pieces: &mut Vec<Rect>,
+    ) -> bool {
+        const MAX_VISITED: usize = 100_000;
+        let mut stack = vec![id];
+        let mut visited = 0usize;
+        while let Some(current) = stack.pop() {
+            visited += 1;
+            if visited > MAX_VISITED {
+                return false;
+            }
+            for child in rendered_children(tree, current).into_iter().rev() {
+                let Some(node) = tree.get_node(child) else {
+                    continue;
+                };
+                if matches!(node.data, obscura_dom::tree::NodeData::Text { .. }) {
+                    if let Some(runs) = text_runs.get(&child) {
+                        pieces.extend(runs.iter().map(|(rect, _)| *rect));
+                    }
+                    continue;
+                }
+                // An out-of-flow or floated descendant is not part of the
+                // inline box: including one drags the wrapper's rect out to
+                // wherever the descendant was placed.
+                if let Some(style) = styles.get(&child) {
+                    if style.display == crate::Display::None
+                        || style.float.is_some()
+                        || matches!(style.position, Some(taffy::Position::Absolute))
+                    {
+                        continue;
+                    }
+                }
+                // A wrapper synthesized earlier in this pass contributes its
+                // own line fragments, not the single union rect, so an outer
+                // wrapper spanning several lines keeps them separate.
+                match (fragments.get(&child), rects.get(&child)) {
+                    (Some(child_fragments), _) => pieces.extend(child_fragments.iter().copied()),
+                    (None, Some(rect)) => pieces.push(*rect),
+                    (None, None) => stack.push(child),
+                }
+            }
+        }
+        true
+    }
+
+    // One fragment per line, not per word: getClientRects() exposes these, and
+    // a multi-line inline has one rect per line box.
+    fn merge_into_line_fragments(mut pieces: Vec<Rect>) -> Vec<Rect> {
+        pieces.sort_by(|a, b| a.y.total_cmp(&b.y).then_with(|| a.x.total_cmp(&b.x)));
+        let mut lines: Vec<Rect> = Vec::new();
+        for piece in pieces {
+            match lines.last_mut() {
+                // Word boxes on one line share a baseline but can differ in
+                // height, so overlap is the test, not equality.
+                Some(line)
+                    if piece.y < line.y + line.height && piece.y + piece.height > line.y =>
+                {
+                    let left = line.x.min(piece.x);
+                    let top = line.y.min(piece.y);
+                    let right = (line.x + line.width).max(piece.x + piece.width);
+                    let bottom = (line.y + line.height).max(piece.y + piece.height);
+                    *line = Rect {
+                        x: left,
+                        y: top,
+                        width: (right - left).max(0.0),
+                        height: (bottom - top).max(0.0),
+                    };
+                }
+                _ => lines.push(piece),
+            }
+        }
+        lines
+    }
+    let mut missing: Vec<NodeId> = styles
+        .iter()
+        .filter(|(id, style)| {
+            // A positioned inline is a containing block for absolute
+            // descendants; installing a synthesized rect would change how
+            // those resolve. Leave its geometry to the existing paths.
+            style.ignores_used_box_sizes()
+                && style.position.is_none()
+                && !rects.contains_key(id)
+        })
+        .map(|(&id, _)| id)
+        .collect();
+    // Deepest first, so a nested wrapper is resolved before the wrapper that
+    // contains it and each subtree is walked once. Node ids do not track
+    // ancestry once script has created or reparented nodes, so depth is
+    // measured from the tree. The id is a tie-break to keep the fragment maps
+    // identical across runs (the incremental layout tests compare them).
+    let depth_of = |mut id: NodeId| {
+        let mut depth = 0u32;
+        while let Some(parent) = rendered_parent(tree, id) {
+            depth += 1;
+            if depth > 10_000 {
+                break;
+            }
+            id = parent;
+        }
+        depth
+    };
+    missing.sort_unstable_by_key(|id| (std::cmp::Reverse(depth_of(*id)), id.raw()));
+    for id in missing {
+        let mut pieces = Vec::new();
+        // A walk that ran out of budget has only part of the subtree, and
+        // partial geometry is worse than none.
+        if !gather(tree, id, rects, text_runs, styles, inline_fragments, &mut pieces) {
+            continue;
+        }
+        if pieces.is_empty() {
+            continue;
+        }
+        let pieces = merge_into_line_fragments(pieces);
+        let mut union = pieces[0];
+        for rect in &pieces[1..] {
+            let left = union.x.min(rect.x);
+            let top = union.y.min(rect.y);
+            let right = (union.x + union.width).max(rect.x + rect.width);
+            let bottom = (union.y + union.height).max(rect.y + rect.height);
+            union = Rect {
+                x: left,
+                y: top,
+                width: (right - left).max(0.0),
+                height: (bottom - top).max(0.0),
+            };
+        }
+        rects.insert(id, union);
+        inline_fragments.entry(id).or_insert(pieces);
+    }
 }
 
 /// Convert Taffy's ordinary-inline line surrogate into the element's actual
@@ -8330,6 +8528,181 @@ fn grow_trailing_auto_cells(tree: &DomTree, styles: &mut HashMap<NodeId, crate::
 /// down as the table's own row gap (space between stacked `<tr>`s) and every
 /// descendant `<tr>`'s column gap (space between cells within a row), without
 /// crossing into a nested `<table>`'s own scope.
+/// One side's border as it takes part in border-collapse conflict resolution.
+#[derive(Clone, Copy)]
+struct CollapsedSide {
+    width: f32,
+    style: crate::BorderStyle,
+    color: Option<[u8; 4]>,
+}
+
+impl CollapsedSide {
+    fn of(style: &crate::LayoutStyle, side: usize) -> Self {
+        let (width, line, color) = match side {
+            0 => (style.border.top, style.border_model.styles.top, style.border_model.colors.top),
+            1 => (style.border.right, style.border_model.styles.right, style.border_model.colors.right),
+            2 => (style.border.bottom, style.border_model.styles.bottom, style.border_model.colors.bottom),
+            _ => (style.border.left, style.border_model.styles.left, style.border_model.colors.left),
+        };
+        Self {
+            width: if line.is_visible() { width } else { 0.0 },
+            style: line,
+            color: color.or(style.border_color).or(style.color),
+        }
+    }
+
+    /// CSS 2.1 17.6.2.1: hidden wins, then the wider border, then the stronger style; on a full
+    /// tie the earlier candidate (the cell itself, then its neighbour, then the table) is kept.
+    fn wins_over(&self, other: &Self) -> bool {
+        fn rank(style: crate::BorderStyle) -> u8 {
+            use crate::BorderStyle::*;
+            match style {
+                Double => 8, Solid => 7, Dashed => 6, Dotted => 5, Ridge => 4, Outset => 3,
+                Groove => 2, Inset => 1, _ => 0,
+            }
+        }
+        if other.style == crate::BorderStyle::Hidden {
+            return false;
+        }
+        if self.style == crate::BorderStyle::Hidden {
+            return true;
+        }
+        self.width > other.width || (self.width == other.width && rank(self.style) > rank(other.style))
+    }
+}
+
+/// Lay out `border-collapse: collapse` tables like browsers: adjacent cells share one border (the
+/// winner of the conflict between the cells and, at the edges, the table), each cell's box holds
+/// half of it, the table's box the outer half of its edge cells' borders, and table padding is
+/// ignored. Cells paint the full shared borders (see `collapsed_paint_border`).
+fn resolve_collapsed_table_borders(tree: &DomTree, styles: &mut HashMap<NodeId, crate::LayoutStyle>) {
+    for table in rendered_descendants(tree, tree.document()) {
+        let is_collapsed_table = tree
+            .borrow_node(table)
+            .is_some_and(|n| n.as_element().is_some_and(|e| e.local.as_ref() == "table"))
+            && styles.get(&table).is_some_and(|s| {
+                s.border_collapse == Some(true) && s.display != crate::Display::None
+            });
+        if !is_collapsed_table {
+            continue;
+        }
+        let mut rows = Vec::new();
+        collect_table_rows(tree, table, styles, &mut rows);
+        // Grid of cell ids, honouring colspan/rowspan.
+        let mut grid: Vec<Vec<Option<NodeId>>> = vec![Vec::new(); rows.len()];
+        let mut placed: Vec<(NodeId, usize, usize, usize, usize)> = Vec::new();
+        let span = |id: NodeId, name: &str| -> usize {
+            tree.borrow_node(id)
+                .and_then(|n| n.get_attribute(name).and_then(|v| v.trim().parse::<usize>().ok()))
+                .unwrap_or(1)
+                .clamp(1, 1000)
+        };
+        for (r, &(row, _)) in rows.iter().enumerate() {
+            let mut c = 0;
+            for cell in rendered_children(tree, row) {
+                let is_cell = tree.borrow_node(cell).is_some_and(|n| {
+                    n.as_element().is_some_and(|e| matches!(e.local.as_ref(), "td" | "th"))
+                }) && styles.get(&cell).is_some_and(|s| s.display != crate::Display::None);
+                if !is_cell {
+                    continue;
+                }
+                while grid[r].get(c).copied().flatten().is_some() {
+                    c += 1;
+                }
+                let (cs, rs) = (span(cell, "colspan").min(1000), span(cell, "rowspan").min(rows.len() - r));
+                for rr in r..r + rs {
+                    if grid[rr].len() < c + cs {
+                        grid[rr].resize(c + cs, None);
+                    }
+                    for cc in c..c + cs {
+                        grid[rr][cc] = Some(cell);
+                    }
+                }
+                placed.push((cell, r, c, rs, cs));
+                c += cs;
+            }
+        }
+        if placed.is_empty() {
+            continue;
+        }
+        let ncols = grid.iter().map(Vec::len).max().unwrap_or(0);
+        let nrows = grid.len();
+        let table_style = styles[&table].clone();
+        let at = |r: usize, c: usize| grid.get(r).and_then(|row| row.get(c)).copied().flatten();
+        // Resolved width of each table edge: the widest border along that edge.
+        let mut table_edges = [0.0f32; 4];
+        let mut resolved: Vec<(NodeId, [CollapsedSide; 4])> = Vec::new();
+        for &(cell, r, c, rs, cs) in &placed {
+            let cell_style = &styles[&cell];
+            let mut sides = [0, 1, 2, 3].map(|side| CollapsedSide::of(cell_style, side));
+            for side in 0..4 {
+                let (neighbour, edge) = match side {
+                    0 => (if r == 0 { None } else { at(r - 1, c) }, r == 0),
+                    1 => (at(r, c + cs), c + cs >= ncols),
+                    2 => (at(r + rs, c), r + rs >= nrows),
+                    _ => (if c == 0 { None } else { at(r, c - 1) }, c == 0),
+                };
+                if let Some(other) = neighbour.filter(|&other| other != cell) {
+                    let theirs = CollapsedSide::of(&styles[&other], (side + 2) % 4);
+                    if theirs.wins_over(&sides[side]) {
+                        sides[side] = theirs;
+                    }
+                }
+                if edge {
+                    let theirs = CollapsedSide::of(&table_style, side);
+                    if theirs.wins_over(&sides[side]) {
+                        sides[side] = theirs;
+                    }
+                    if sides[side].style != crate::BorderStyle::Hidden {
+                        table_edges[side] = table_edges[side].max(sides[side].width);
+                    }
+                }
+            }
+            resolved.push((cell, sides));
+        }
+        for (cell, sides) in resolved {
+            let Some(style) = styles.get_mut(&cell) else { continue };
+            let width = |side: &CollapsedSide| {
+                if side.style == crate::BorderStyle::Hidden { 0.0 } else { side.width }
+            };
+            let full = crate::Edges {
+                top: width(&sides[0]),
+                right: width(&sides[1]),
+                bottom: width(&sides[2]),
+                left: width(&sides[3]),
+            };
+            // Whole-pixel halves keep every shared line on the pixel grid: the cell keeps the lower
+            // half on its top/left and the upper half on its bottom/right, and the neighbour (or the
+            // table edge) takes the rest.
+            style.border = crate::Edges {
+                top: (full.top / 2.0).floor(),
+                right: (full.right / 2.0).ceil(),
+                bottom: (full.bottom / 2.0).ceil(),
+                left: (full.left / 2.0).floor(),
+            };
+            style.border_model.styles.top = sides[0].style;
+            style.border_model.styles.right = sides[1].style;
+            style.border_model.styles.bottom = sides[2].style;
+            style.border_model.styles.left = sides[3].style;
+            style.border_model.colors.top = sides[0].color;
+            style.border_model.colors.right = sides[1].color;
+            style.border_model.colors.bottom = sides[2].color;
+            style.border_model.colors.left = sides[3].color;
+            style.collapsed_paint_border = Some(full);
+        }
+        if let Some(style) = styles.get_mut(&table) {
+            style.border = crate::Edges {
+                top: (table_edges[0] / 2.0).ceil(),
+                right: (table_edges[1] / 2.0).floor(),
+                bottom: (table_edges[2] / 2.0).floor(),
+                left: (table_edges[3] / 2.0).ceil(),
+            };
+            style.padding = crate::Edges::default();
+            style.collapsed_paint_border = Some(crate::Edges::default());
+        }
+    }
+}
+
 fn propagate_border_spacing(tree: &DomTree, styles: &mut HashMap<NodeId, crate::LayoutStyle>) {
     fn local_name(tree: &DomTree, id: NodeId) -> Option<String> {
         tree.borrow_node(id)
@@ -9511,7 +9884,16 @@ fn apply_table_row_geometry(
             // Taffy's content_size is the furthest content/child overflow in
             // border-box coordinates (an empty padded cell reports its padding
             // extent), so it is already the right natural border-box floor.
-            let mut natural = layout.content_size.height.max(edges);
+            // Except for borders: a measured leaf (a text-only cell) reports
+            // its content plus padding without either border, and a cell with
+            // block children stops short of its bottom border, so a bordered
+            // cell came out shorter than its content.
+            let missing_borders = if taffy_tree.child_count(cell) == 0 {
+                layout.border.top + layout.border.bottom
+            } else {
+                layout.border.bottom
+            };
+            let mut natural = (layout.content_size.height + missing_borders).max(edges);
             if let Some(dom_id) = id_map.get(&cell) {
                 if let Some(style) = styles.get(dom_id) {
                     if let crate::Dimension::Px(height) = style.height {
@@ -10097,7 +10479,7 @@ fn has_inline_content(
             return false;
         };
         match &node.data {
-            obscura_dom::tree::NodeData::Text { contents } => !contents.trim().is_empty(),
+            obscura_dom::tree::NodeData::Text { contents } => !css_blank(contents),
             _ => styles
                 .get(&cid)
                 .map(|s| {
@@ -10376,7 +10758,7 @@ fn build_flex_grid_children(
     effective_children.retain(|child| match child {
         EffectiveGridChild::Dom(node) => {
             tree.borrow_node(*node).is_some_and(|node| node.is_element())
-                || !tree.text_content(*node).trim().is_empty()
+                || !css_blank(&tree.text_content(*node))
         }
         EffectiveGridChild::Generated { .. } => true,
     });
@@ -10474,6 +10856,8 @@ fn is_flattenable_inline(
         && style.background_image.is_none()
         && style.mask_image.is_none()
         && style.border == crate::Edges::default()
+        && style.padding == crate::Edges::default()
+        && style.margin == crate::Edges::default()
         && style.position.is_none()
         && !style.overflow_hidden
         && style.float.is_none()
@@ -10507,7 +10891,7 @@ fn build_text_words(
     let mut display_text = String::new();
     let mut in_space = false;
     for c in contents.chars() {
-        if c.is_whitespace() {
+        if is_css_space(c) {
             if !in_space {
                 display_text.push(' ');
                 in_space = true;
@@ -10584,7 +10968,7 @@ fn build_shaped_word_leaves(
 ) -> Vec<taffy::NodeId> {
     let mut leaves = Vec::new();
     for token in tokenize_with_spaces(text) {
-        if token.trim().is_empty() {
+        if css_blank(&token) {
             continue;
         }
         // A token normally retains one trailing collapsed space. Shape it as
@@ -10678,7 +11062,7 @@ fn build_word_leaves(
             // height, so it never adds a spurious blank row when it lands
             // between block-level siblings (e.g. formatting whitespace
             // around a run of now-collapsed, display:none list items).
-            let height = if token.trim().is_empty() {
+            let height = if css_blank(&token) {
                 0.0
             } else {
                 line_height.max(0.0)
@@ -10797,7 +11181,7 @@ fn build_in_flow_pseudo(
         // structures. Clearfixes conventionally use `content:" "`, so
         // retaining that text as a measured leaf gives the otherwise-empty
         // generated table a spurious space glyph of intrinsic width.
-        .filter(|text| !text.is_empty() && !(pseudo.is_table_box && text.trim().is_empty()))
+        .filter(|text| !text.is_empty() && !(pseudo.is_table_box && css_blank(text)))
         .map(|text| build_pseudo_content(host, text, pseudo, taffy_tree, words, engine, ifc_items))
         .unwrap_or_default();
     let mut taffy_style = to_taffy_style(pseudo);
@@ -11792,7 +12176,7 @@ fn build_table(
         let ignorable = |child: NodeId| {
             styles.get(&child).is_some_and(|style| style.display == crate::Display::None)
                 || tree.with_node(child, |node| !node.is_element()
-                    && tree.text_content(child).trim().is_empty()).unwrap_or(false)
+                    && css_blank(&tree.text_content(child))).unwrap_or(false)
         };
         let all_rendered_children_are_cells = flattened.iter().all(|child|
             ignorable(*child) || styles.get(child).is_some_and(|style| style.is_table_cell_box));
@@ -12602,7 +12986,7 @@ fn definite_row_flex_intrinsic_width(
             let node = tree.borrow_node(child)?;
             if matches!(
                 &node.data,
-                obscura_dom::tree::NodeData::Text { contents } if contents.trim().is_empty()
+                obscura_dom::tree::NodeData::Text { contents } if css_blank(contents)
             ) {
                 continue;
             }
@@ -13503,7 +13887,7 @@ fn build(
         dom_children = flat;
         dom_children.retain(|&cid| {
             tree.borrow_node(cid).map_or(false, |n| n.is_element())
-                || !tree.text_content(cid).trim().is_empty()
+                || !css_blank(&tree.text_content(cid))
         });
         // Flex and grid placement consume the order-modified document order.
         // Rust's stable sort preserves source order for equal values, exactly
@@ -13525,7 +13909,7 @@ fn build(
         if !has_inline_ish_content {
             dom_children.retain(|&cid| {
                 tree.with_node(cid, |node| node.is_element()).unwrap_or(false)
-                    || !tree.text_content(cid).trim().is_empty()
+                    || !css_blank(&tree.text_content(cid))
             });
         }
         // A float nested directly in a transparent inline wrapper (the common
@@ -13648,7 +14032,7 @@ fn build(
         // belongs on `justify_content`. Real `justify-content` from actual CSS
         // wins if present.
         if style.justify_content.is_none() {
-            taffy_style.justify_content = match style.text_align {
+            taffy_style.justify_content = match style.physical_text_align() {
                 Some(taffy::AlignItems::FLEX_END) => Some(taffy::JustifyContent::FLEX_END),
                 Some(taffy::AlignItems::CENTER) => Some(taffy::JustifyContent::CENTER),
                 _ => taffy_style.justify_content,
@@ -13875,7 +14259,7 @@ fn inline_wrapper_float(
                 return false;
             };
             if !node.is_element() {
-                return !tree.text_content(child).trim().is_empty();
+                return !css_blank(&tree.text_content(child));
             }
             styles
                 .get(&child)
@@ -14060,11 +14444,15 @@ fn build_mixed_block(
                 child_ids.extend(built);
             }
             Seg::Run(run) => {
-                let has_text_strut = run.iter().any(|&cid| {
-                    tree.borrow_node(cid).map_or(false, |node| {
-                        matches!(node.data, obscura_dom::tree::NodeData::Text { .. })
-                    })
-                });
+                // Every line box starts with the block's strut, except in quirks mode where it
+                // only counts when the block holds text directly (the line height quirk).
+                let has_text_strut = !tree.is_quirks()
+                    || run.iter().any(|&cid| {
+                        tree.borrow_node(cid).map_or(false, |node| {
+                            matches!(&node.data, obscura_dom::tree::NodeData::Text { contents }
+                                if !css_blank(contents))
+                        })
+                    });
                 // Collapsible source formatting at the start/end of an inline
                 // run does not create line width. Preserve whitespace between
                 // inline siblings, but trim indentation adjacent to block
@@ -14072,7 +14460,7 @@ fn build_mixed_block(
                 let is_whitespace_text = |cid: NodeId| {
                     tree.borrow_node(cid).map_or(false, |node| {
                         matches!(node.data, obscura_dom::tree::NodeData::Text { .. })
-                            && tree.text_content(cid).trim().is_empty()
+                            && css_blank(&tree.text_content(cid))
                     })
                 };
                 let start = run
@@ -14147,9 +14535,25 @@ fn build_mixed_block(
                         };
                         atoms.push(taffy_tree.new_leaf(breaker_style).ok()?);
                     } else {
-                        atoms.extend(build_any(
+                        let built = build_any(
                             tree, rc, taffy_tree, id_map, words, engine, ifc_items, styles,
-                        ));
+                        );
+                        if has_text_strut && is_baseline_replaced(tree, rc, styles) {
+                            // The line keeps the strut's descent below a baseline-aligned image.
+                            let depth = crate::inline::strut_depth_below_baseline(style);
+                            for &leaf in &built {
+                                if let Ok(current) = taffy_tree.style(leaf) {
+                                    let mut grown = current.clone();
+                                    let bottom = grown.margin.bottom.into_raw();
+                                    if bottom.tag() == taffy::CompactLength::LENGTH_TAG {
+                                        grown.margin.bottom =
+                                            taffy::LengthPercentageAuto::length(bottom.value() + depth);
+                                        let _ = taffy_tree.set_style(leaf, grown);
+                                    }
+                                }
+                            }
+                        }
+                        atoms.extend(built);
                     }
                 }
                 if join_after {
@@ -14246,7 +14650,7 @@ fn needs_column_flex_text_fit_content_cap(
             matches!(
                 &node.data,
                 obscura_dom::tree::NodeData::Text { contents }
-                    if !contents.trim().is_empty()
+                    if !css_blank(contents)
             )
         })
     });
@@ -14339,7 +14743,7 @@ fn inline_wraps_only_in_flow_blocks(
             continue;
         };
         if let obscura_dom::tree::NodeData::Text { contents } = &node.data {
-            if !contents.trim().is_empty() {
+            if !css_blank(contents) {
                 return false;
             }
             continue;
@@ -14424,8 +14828,27 @@ fn run_leaf_style() -> taffy::Style {
 /// context. The parent's `text-align` moves the run's line content via
 /// justify-content, exactly as the old whole-container
 /// promotion did, but scoped to the run so sibling blocks stay full width.
+/// A replaced element (image, video, ...) laid out inline and aligned on the baseline.
+fn is_baseline_replaced(tree: &DomTree, id: NodeId, styles: &HashMap<NodeId, crate::LayoutStyle>) -> bool {
+    let replaced = tree.borrow_node(id).is_some_and(|node| {
+        node.as_element().is_some_and(|element| {
+            matches!(
+                element.local.as_ref(),
+                "img" | "svg" | "video" | "canvas" | "iframe" | "object" | "embed"
+            )
+        })
+    });
+    replaced
+        && styles.get(&id).is_some_and(|style| {
+            style.vertical_align.is_none()
+                && !matches!(style.display, crate::Display::Block | crate::Display::None)
+                && !matches!(style.position, Some(taffy::Position::Absolute))
+                && style.float.is_none()
+        })
+}
+
 fn run_wrapper_style(parent: &crate::LayoutStyle, has_text_strut: bool) -> taffy::Style {
-    let justify = match parent.text_align {
+    let justify = match parent.physical_text_align() {
         Some(taffy::AlignItems::FLEX_END) => Some(taffy::JustifyContent::FLEX_END),
         Some(taffy::AlignItems::CENTER) => Some(taffy::JustifyContent::CENTER),
         _ => None,
@@ -14735,7 +15158,7 @@ fn is_structural_native_clear_box(tree: &DomTree, id: NodeId, style: &crate::Lay
         && style.float.is_none()
         && style.clear.is_some()
         && !matches!(style.position, Some(taffy::Position::Absolute))
-        && tree.text_content(id).trim().is_empty()
+        && css_blank(&tree.text_content(id))
         && style.before_pseudo.is_none()
         && style.after_pseudo.is_none()
 }
@@ -14753,7 +15176,7 @@ fn is_structural_native_float_pseudo(style: &crate::LayoutStyle) -> bool {
         && style
             .before_content
             .as_deref()
-            .map_or(true, |content| content.trim().is_empty())
+            .map_or(true, |content| css_blank(content))
 }
 
 /// Native taffy floats are currently sound for a deliberately small structural
@@ -14808,7 +15231,7 @@ fn can_use_native_float_band(
             if matches!(
                 &node.data,
                 obscura_dom::tree::NodeData::Text { contents }
-                    if !contents.trim().is_empty()
+                    if !css_blank(contents)
             ) {
                 return false;
             }
@@ -15062,7 +15485,7 @@ fn build_children_with_float_zone(
                             .get(cid)
                             .is_some_and(|style| style.display != crate::Display::None)
                     } else {
-                        !tree.text_content(*cid).trim().is_empty()
+                        !css_blank(&tree.text_content(*cid))
                     }
                 })
             })
@@ -15224,7 +15647,7 @@ fn build_children_with_float_zone(
                 continue;
             }
             let is_whitespace = tree.borrow_node(cid).map_or(false, |node| {
-                !node.is_element() && tree.text_content(cid).trim().is_empty()
+                !node.is_element() && css_blank(&tree.text_content(cid))
             });
             if is_whitespace {
                 if has_flow_content && pending_whitespace.is_none() {
@@ -15325,7 +15748,7 @@ fn build_children_with_float_zone(
             return true;
         };
         if !node.is_element() {
-            return tree.text_content(cid).trim().is_empty();
+            return css_blank(&tree.text_content(cid));
         }
         let style = styles.get(&cid);
         if style.is_some_and(|style| style.display == crate::Display::None) {
@@ -15347,7 +15770,7 @@ fn build_children_with_float_zone(
                     && style.after_pseudo.is_none()
             })
             .unwrap_or(true);
-        no_size && tree.text_content(cid).trim().is_empty()
+        no_size && css_blank(&tree.text_content(cid))
     };
     let mut opposite_idx = float_idx + 1;
     while opposite_idx < dom_children.len() && is_empty_bridge(dom_children[opposite_idx]) {
@@ -15420,7 +15843,7 @@ fn build_children_with_float_zone(
             float_count += 1;
             run_end += 1;
         } else if tree.borrow_node(cid).map_or(false, |n| !n.is_element())
-            && tree.text_content(cid).trim().is_empty()
+            && css_blank(&tree.text_content(cid))
         {
             run_end += 1;
         } else {
@@ -17757,12 +18180,16 @@ mod tests {
         let logo = rect("logo");
 
         assert_eq!((logo.width, logo.height), (70.0, 70.0));
+        // Chromium gives exactly 215: the 70px logo, 2x15px padding and a 115px
+        // `porkbun` at 34.5px in the UA default (serif) face. The old `> 220`
+        // threshold was calibrated against the sans default (as upstream PR #763).
         assert!(
-            brand.width > 220.0,
+            (brand.width - 215.0).abs() < 1.0,
             "the nested float must aggregate the image and label on its max-content line: {brand:?}"
         );
+        // Chromium gives exactly 248 (215 + the 33px margin below).
         assert!(
-            header.width > 255.0 && header.width < 259.0,
+            (header.width - 248.0).abs() < 1.0,
             "the hidden 22px toggle icon must not cap the outer shrink-to-fit width: {header:?}"
         );
         assert!(

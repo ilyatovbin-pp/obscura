@@ -1456,6 +1456,19 @@ impl ShapeLine {
         shaping: Shaping,
         tab_width: u16,
     ) {
+        self.build_with_level(font_system, line, attrs_list, shaping, tab_width, None);
+    }
+
+    /// [`Self::build`] with an explicit paragraph base direction (`None` = detect it).
+    pub fn build_with_level(
+        &mut self,
+        font_system: &mut FontSystem,
+        line: &str,
+        attrs_list: &AttrsList,
+        shaping: Shaping,
+        tab_width: u16,
+        paragraph_level: Option<unicode_bidi::Level>,
+    ) {
         let mut spans = mem::take(&mut self.spans);
 
         // Cache the shape spans in reverse order so they can be popped for reuse in the same order.
@@ -1463,7 +1476,7 @@ impl ShapeLine {
         cached_spans.clear();
         cached_spans.extend(spans.drain(..).rev());
 
-        let bidi = unicode_bidi::BidiInfo::new(line, None);
+        let bidi = unicode_bidi::BidiInfo::new(line, paragraph_level);
         let rtl = if bidi.paragraphs.is_empty() {
             false
         } else {

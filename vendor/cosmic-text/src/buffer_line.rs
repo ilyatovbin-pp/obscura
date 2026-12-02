@@ -13,6 +13,11 @@ pub struct BufferLine {
     ending: LineEnding,
     attrs_list: AttrsList,
     align: Option<Align>,
+    /// Paragraph base direction for the bidi algorithm; `None` detects it from the first strong character.
+    bidi_level: Option<unicode_bidi::Level>,
+    /// CSS `line-height: normal`: grow each laid-out line to fit its glyphs' fonts (see
+    /// [`Self::set_line_height_from_glyphs`]); the value is the primary font's normal line height.
+    glyph_line_height_floor: Option<f32>,
     shape_opt: Cached<ShapeLine>,
     layout_opt: Cached<Vec<LayoutLine>>,
     shaping: Shaping,
@@ -34,6 +39,8 @@ impl BufferLine {
             ending,
             attrs_list,
             align: None,
+            bidi_level: None,
+            glyph_line_height_floor: None,
             shape_opt: Cached::Empty,
             layout_opt: Cached::Empty,
             shaping,
@@ -55,6 +62,8 @@ impl BufferLine {
         self.ending = ending;
         self.attrs_list = attrs_list;
         self.align = None;
+        self.bidi_level = None;
+        self.glyph_line_height_floor = None;
         self.shape_opt.set_unused();
         self.layout_opt.set_unused();
         self.shaping = shaping;
@@ -142,6 +151,48 @@ impl BufferLine {
     /// Will reset layout if it differs from current alignment.
     /// Setting to None will use `Align::Right` for RTL lines, and `Align::Left` for LTR lines.
     /// Returns true if the line was reset
+    /// Set the paragraph base direction (CSS `direction`) used by the bidi algorithm.
+    ///
+    /// `None` detects it from the first strong character (the default). Browsers instead use the
+    /// element's `direction`, so `ltr` text starting with Arabic or Hebrew keeps an LTR run order.
+    /// Returns true if the line was reset
+    pub fn set_bidi_level(&mut self, level: Option<unicode_bidi::Level>) -> bool {
+        if level != self.bidi_level {
+            self.bidi_level = level;
+            self.shape_opt.set_unused();
+            self.layout_opt.set_unused();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// CSS `line-height: normal`: browsers size each line box to fit the fonts its glyphs actually
+    /// use, so a line that falls back to a taller font (CJK, Thai, ...) is taller than the primary
+    /// font's normal line height. `Some(normal_line_height)` grows every laid-out line to at least
+    /// its glyphs' rounded ascent + descent; `None` keeps the fixed line height (the default).
+    /// Returns true if the line was reset
+    pub fn set_line_height_from_glyphs(&mut self, normal_line_height: Option<f32>) -> bool {
+        if normal_line_height != self.glyph_line_height_floor {
+            self.glyph_line_height_floor = normal_line_height;
+            self.layout_opt.set_unused();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn grow_lines_to_glyphs(floor: Option<f32>, layout: &mut [LayoutLine]) {
+        let Some(normal) = floor else { return };
+        for line in layout {
+            let glyphs = line.max_ascent.round() + line.max_descent.round();
+            let current = line.line_height_opt.unwrap_or(normal);
+            if glyphs > current {
+                line.line_height_opt = Some(glyphs);
+            }
+        }
+    }
+
     pub fn set_align(&mut self, align: Option<Align>) -> bool {
         if align != self.align {
             self.align = align;
@@ -210,12 +261,13 @@ impl BufferLine {
                 .shape_opt
                 .take_unused()
                 .unwrap_or_else(ShapeLine::empty);
-            line.build(
+            line.build_with_level(
                 font_system,
                 &self.text,
                 &self.attrs_list,
                 self.shaping,
                 tab_width,
+                self.bidi_level,
             );
             self.shape_opt.set_used(line);
             self.layout_opt.set_unused();
@@ -255,6 +307,7 @@ impl BufferLine {
                 &mut layout,
                 match_mono_width,
             );
+            Self::grow_lines_to_glyphs(self.glyph_line_height_floor, &mut layout);
             self.layout_opt.set_used(layout);
         }
         self.layout_opt.get().expect("layout not found")
@@ -278,6 +331,7 @@ impl BufferLine {
         shape.layout_to_buffer_with_line_widths(&mut font_system.shape_buffer, font_size,
             Some(width), wrap, align, &mut layout, match_mono_width,
             |index| Some(widths.get(index).copied().unwrap_or(width)));
+        Self::grow_lines_to_glyphs(self.glyph_line_height_floor, &mut layout);
         self.layout_opt.set_used(layout);
         self.layout_opt.get_mut().expect("layout not found")
     }
@@ -307,6 +361,8 @@ impl BufferLine {
             ending: LineEnding::default(),
             attrs_list: AttrsList::new(&Attrs::new()),
             align: None,
+            bidi_level: None,
+            glyph_line_height_floor: None,
             shape_opt: Cached::Empty,
             layout_opt: Cached::Empty,
             shaping: Shaping::Advanced,

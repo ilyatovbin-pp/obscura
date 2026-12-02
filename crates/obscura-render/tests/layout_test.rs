@@ -5735,3 +5735,392 @@ fn a_functional_zero_basis_preserves_intrinsic_column_content() {
         assert_eq!(rect.height, 100.0, "{basis}: {rect:?}");
     }
 }
+
+/// HTML's UA sheet gives <hr> a 1px inset border on every side and 0.5em block
+/// margins (Chromium: 2px tall, 8px above and below at 16px). Without it the rule
+/// had no size and everything after it moved up by 18px.
+#[test]
+fn hr_has_the_ua_border_and_margins() {
+    let tree = parse_html(
+        "<html><body style='margin:0'><div id=top style='height:10px'></div><hr id=rule><div id=after style='height:10px'></div></body></html>",
+    );
+    let layout = layout_dom(&tree, (400.0, 200.0));
+    let rect = |id: &str| layout.rects[&tree.get_element_by_id(id).unwrap()];
+    let rule = rect("rule");
+    assert_eq!((rule.y, rule.height, rule.width), (18.0, 2.0, 400.0), "{rule:?}");
+    assert_eq!(rect("after").y, 28.0);
+}
+
+/// Outlook/Word email HTML sizes boxes and images in `in`/`pt`; every CSS
+/// absolute unit must resolve with the exact CSS ratios (1in = 96px = 72pt).
+#[test]
+fn absolute_length_units_resolve_like_chrome() {
+    let tree = parse_html(
+        "<html><body style='margin:0'>\
+         <div id=pt style='width:72pt;height:1px'></div><div id=in style='width:1in;height:1px'></div>\
+         <div id=cm style='width:2.54cm;height:1px'></div><div id=mm style='width:25.4mm;height:1px'></div>\
+         <div id=pc style='width:6pc;height:1px'></div><div id=q style='width:101.6Q;height:1px'></div>\
+         <div id=email style='width:337.5pt;height:1px'></div>\
+         <img id=img width=47 height=36 style='width:.5in;height:.375in' src='data:,'>\
+         </body></html>",
+    );
+    let layout = layout_dom(&tree, (1280.0, 400.0));
+    let width = |id: &str| layout.rects[&tree.get_element_by_id(id).unwrap()].width;
+    for id in ["pt", "in", "cm", "mm", "pc", "q"] {
+        assert!((width(id) - 96.0).abs() < 0.01, "{id}: {}", width(id));
+    }
+    assert!((width("email") - 450.0).abs() < 0.01, "{}", width("email"));
+    let img = layout.rects[&tree.get_element_by_id("img").unwrap()];
+    assert_eq!((img.width, img.height), (48.0, 36.0));
+}
+
+// From upstream PR #727 (flattened inline wrappers get DOM geometry)
+
+#[test]
+fn flattened_inline_wrappers_keep_dom_geometry_next_to_replaced_siblings() {
+    // An inline run holding a replaced sibling takes the mixed-run path, where
+    // the wrapper is spliced into its parent's children and owns no box. It
+    // still needs a rect: automation clicks labels and spans by coordinate.
+    let tree = parse_html(
+        r#"
+        <style>
+          html, body { margin:0; font:16px/17px monospace }
+        </style>
+        <div><label id="with-input">toggle</label><input type="checkbox"></div>
+        <div><span id="with-image">caption</span><img src="x.png" width="10" height="10"></div>
+        <div><span id="plain">alone</span></div>
+        <div style="position:relative">
+          <span id="positioned" style="position:absolute">absolute</span>
+          <input type="checkbox">
+        </div>
+        "#,
+    );
+    let layout = layout_dom(&tree, (400.0, 200.0));
+    let rect = |id| layout.rects[&tree.get_element_by_id(id).unwrap()];
+
+    for id in ["with-input", "with-image"] {
+        let flattened = rect(id);
+        let plain = rect("plain");
+        assert!(
+            flattened.width > 0.0 && flattened.height > 0.0,
+            "{id} must report its content geometry, got {flattened:?}"
+        );
+        // Within a pixel of an ordinary inline: the synthesized union is
+        // derived from text-run boxes, the unflattened rect from the font box.
+        assert!(
+            (flattened.height - plain.height).abs() <= 1.0,
+            "{id} must be one line tall like an ordinary inline: {flattened:?} vs {plain:?}"
+        );
+    }
+
+    // A positioned inline is a containing block for absolute descendants, so
+    // its geometry stays with the paths that resolve those insets.
+    let positioned = rect("positioned");
+    assert!(
+        positioned.width > 0.0,
+        "positioned inline keeps its own layout box: {positioned:?}"
+    );
+}
+
+#[test]
+fn flattened_inline_geometry_excludes_out_of_flow_and_merges_lines() {
+    // The synthesized union must describe the inline box itself: an absolutely
+    // positioned descendant is not part of it, and a wrapped inline exposes one
+    // fragment per line rather than one per word.
+    let tree = parse_html(
+        r#"
+        <style>
+          html, body { margin:0; font:16px/18px monospace }
+        </style>
+        <div style="position:relative">
+          <span id="host">text <span style="position:absolute;left:900px">far</span></span>
+          <input type="checkbox">
+        </div>
+        <div style="width:80px"><span id="wrapped">aaa bbb ccc ddd</span><input type="checkbox"></div>
+        "#,
+    );
+    let layout = layout_dom(&tree, (400.0, 300.0));
+    let host = layout.rects[&tree.get_element_by_id("host").unwrap()];
+    assert!(
+        host.width < 200.0,
+        "an absolute descendant must not stretch the inline box: {host:?}"
+    );
+
+    let wrapped_id = tree.get_element_by_id("wrapped").unwrap();
+    let fragments = &layout.inline_fragments[&wrapped_id];
+    assert!(
+        fragments.len() > 1 && fragments.len() <= 4,
+        "wrapped inline exposes one fragment per line, got {}: {fragments:?}",
+        fragments.len()
+    );
+    for pair in fragments.windows(2) {
+        assert!(
+            pair[1].y >= pair[0].y + pair[0].height - 0.5,
+            "fragments must be one per line, not per word: {fragments:?}"
+        );
+    }
+}
+
+#[test]
+fn deeply_nested_flattened_inline_wrappers_all_keep_geometry() {
+    // The walk is bounded by a node budget rather than by depth, so nesting
+    // far past any plausible recursion limit still resolves every wrapper.
+    let open: String = (0..70).map(|i| format!("<span id=\"d{i}\">")).collect();
+    let close = "</span>".repeat(70);
+    let tree = parse_html(&format!(
+        r#"<style>html, body {{ margin:0; font:16px/18px monospace }}</style>
+        <div>{open}deep{close}<input type="checkbox"></div>"#
+    ));
+    let layout = layout_dom(&tree, (400.0, 200.0));
+    for id in ["d0", "d35", "d69"] {
+        let rect = layout.rects[&tree.get_element_by_id(id).unwrap()];
+        assert!(
+            rect.width > 0.0 && rect.height > 0.0,
+            "{id} must keep geometry at any nesting depth, got {rect:?}"
+        );
+    }
+}
+
+#[test]
+fn an_inline_with_horizontal_margin_keeps_its_box_on_the_mixed_run_path() {
+    // Flattening splices the wrapper's children into the parent and drops the
+    // wrapper's own edges with it, so a margined inline used to lay its
+    // following sibling out 50px too far left (Chrome puts the input at 60).
+    // Margin joins border and padding as a reason not to flatten.
+    let tree = parse_html(
+        r#"<style>html, body { margin:0; font:16px/18px monospace }</style>
+        <div><span id="m" style="margin-left:50px">A</span><input id="after"></div>"#,
+    );
+    let layout = layout_dom(&tree, (400.0, 200.0));
+    let wrapper = layout.rects[&tree.get_element_by_id("m").unwrap()];
+    let after = layout.rects[&tree.get_element_by_id("after").unwrap()];
+    assert!(
+        wrapper.x >= 50.0,
+        "the margin must offset the inline itself, got {wrapper:?}"
+    );
+    assert!(
+        after.x >= wrapper.x + wrapper.width,
+        "the following sibling must start after the margined inline, got {after:?} vs {wrapper:?}"
+    );
+}
+
+/// Unknown and custom elements default to `display: inline` like in browsers.
+/// Email header text such as `Message-ID: <id@host>` parses the address as an
+/// element; laid out as a block it broke every such line in two.
+#[test]
+fn unknown_and_custom_elements_are_inline() {
+    let tree = parse_html(
+        "<html><body style='margin:0;font:16px/20px serif'>\
+         <div id=header>Message-ID: <CABF123@mail.gmail.com><br>From: x</div>\
+         <div id=custom>a <my-widget>b</my-widget> c</div></body></html>",
+    );
+    let layout = layout_dom(&tree, (800.0, 400.0));
+    let height = |id: &str| layout.rects[&tree.get_element_by_id(id).unwrap()].height;
+    assert_eq!(height("header"), 40.0, "two lines, not three");
+    assert_eq!(height("custom"), 20.0, "one line");
+}
+
+/// The paragraph direction comes from CSS `direction`, not from the first strong
+/// character: in an `ltr` block the Latin run after leading Arabic stays to its right.
+#[test]
+fn ltr_paragraph_starting_with_arabic_keeps_ltr_run_order() {
+    let tree = parse_html(
+        "<html><body style='margin:0;font:16px serif'>\
+         <div id=p><span id=ar>رقم المناقصة</span> <span id=en>Tender Number</span></div></body></html>",
+    );
+    let layout = layout_dom(&tree, (800.0, 200.0));
+    let x = |id: &str| layout.rects[&tree.get_element_by_id(id).unwrap()].x;
+    assert!(x("ar") < x("en"), "ar={} en={}", x("ar"), x("en"));
+}
+
+/// Gmail and Outlook write a blank line as `<div><br></div>`: a block whose only
+/// content is a line break is one line tall in browsers, not empty.
+#[test]
+fn block_with_only_a_br_is_one_line_tall() {
+    let tree = parse_html(
+        "<html><body style='margin:0;font:16px/20px serif'>\
+         <div id=a>first</div><div id=blank><br></div><div id=b>second</div>\
+         <p id=p style='margin:0'>x<br><br>y</p></body></html>",
+    );
+    let layout = layout_dom(&tree, (800.0, 400.0));
+    let rect = |id: &str| layout.rects[&tree.get_element_by_id(id).unwrap()];
+    assert_eq!(rect("blank").height, 20.0);
+    assert_eq!(rect("b").y, 40.0);
+    assert_eq!(rect("p").height, 60.0, "x, an empty line, y");
+}
+
+/// Outlook writes a blank line as `<p class=MsoNormal><o:p>&nbsp;</o:p></p>`; a
+/// no-break space is not collapsible white space, so the paragraph is one line tall.
+#[test]
+fn paragraph_with_only_a_no_break_space_is_one_line_tall() {
+    let tree = parse_html(
+        "<html><body style='margin:0;font:16px/20px serif'>\
+         <p id=a style='margin:0'>first</p><p id=blank style='margin:0'><o:p>&nbsp;</o:p></p>\
+         <p id=nbsp style='margin:0'>&nbsp;</p><p id=b style='margin:0'>second</p></body></html>",
+    );
+    let layout = layout_dom(&tree, (800.0, 400.0));
+    let rect = |id: &str| layout.rects[&tree.get_element_by_id(id).unwrap()];
+    assert_eq!(rect("nbsp").height, 20.0, "bare no-break space");
+    assert_eq!(rect("blank").height, 20.0, "no-break space inside an unknown element");
+    assert_eq!(rect("b").y, 60.0);
+}
+
+/// `<table border=1>` (email's most common table markup) maps to a 1px outset
+/// table border plus a 1px inset border on every cell (HTML presentational hints).
+#[test]
+fn table_border_attribute_borders_the_table_and_its_cells() {
+    let tree = parse_html(
+        "<html><body style='margin:0;font:16px/20px serif'>\
+         <table id=t border=1><tr><td id=c>x</td></tr></table>\
+         <table id=plain><tr><td id=pc>x</td></tr></table></body></html>",
+    );
+    let layout = layout_dom(&tree, (800.0, 400.0));
+    let rect = |id: &str| layout.rects[&tree.get_element_by_id(id).unwrap()];
+    // table: cell + 2*2 spacing (+ 2*1 border from the hint). Cells get the hint's
+    // `1px inset gray`, which lays out exactly like the same author CSS: 20px line +
+    // 2*1 padding + 2*1 border, as in Chrome.
+    assert_eq!((rect("pc").height, rect("plain").height), (22.0, 26.0));
+    assert_eq!((rect("c").height, rect("t").height), (24.0, 30.0));
+    let css = parse_html(
+        "<html><body style='margin:0;font:16px/20px serif'>\
+         <table style='border:1px outset gray'><tr><td id=c style='border:1px inset gray'>x</td></tr></table></body></html>",
+    );
+    let css_layout = layout_dom(&css, (800.0, 400.0));
+    assert_eq!(rect("c").height, css_layout.rects[&css.get_element_by_id("c").unwrap()].height);
+}
+
+
+/// Outlook's `font-family:"Calibri","sans-serif"` must render with the serif
+/// default like Chrome (neither quoted name exists), not the sans face.
+#[cfg(feature = "paint")]
+#[test]
+fn quoted_generic_family_renders_like_an_unknown_font() {
+    let tree = parse_html(
+        "<html><body style='margin:0;font-size:16px'>\
+         <span id=q style='font-family:\"Calibri\",\"sans-serif\"'>Content library sample</span><br>\
+         <span id=serif style='font-family:serif'>Content library sample</span><br>\
+         <span id=sans style='font-family:sans-serif'>Content library sample</span></body></html>",
+    );
+    let layout = layout_dom(&tree, (800.0, 400.0));
+    let width = |id: &str| layout.rects[&tree.get_element_by_id(id).unwrap()].width;
+    assert_eq!(width("q"), width("serif"));
+    assert_ne!(width("q"), width("sans"));
+}
+
+/// With `line-height: normal`, a line whose glyphs fall back to a taller font is
+/// taller, as in Chrome (Korean in Noto Sans CJK: 24px at 16px vs 18px for Latin).
+/// The bundled fonts have no CJK, so a loaded taller face stands in here via its
+/// metrics: the line must never be shorter than the primary normal line height.
+#[cfg(feature = "paint")]
+#[test]
+fn normal_line_height_never_shrinks_below_the_primary_font() {
+    let tree = parse_html(
+        "<html><body style='margin:0;font:16px serif'><div id=latin>Hello</div>\
+         <div id=fixed style='line-height:10px'>Hello</div></body></html>",
+    );
+    let layout = layout_dom(&tree, (800.0, 400.0));
+    let height = |id: &str| layout.rects[&tree.get_element_by_id(id).unwrap()].height;
+    assert_eq!(height("latin"), 18.0);
+    assert_eq!(height("fixed"), 10.0, "explicit line-height is not grown");
+}
+
+/// Quirks mode (no doctype, so most HTML email) ignores the block's strut unless the block holds text
+/// directly: a 10pt span in a 20pt block makes a 16px line, not 31px (Chrome's line height quirk).
+#[cfg(feature = "paint")]
+#[test]
+fn quirks_mode_line_boxes_ignore_the_strut_without_direct_text() {
+    let height = |prefix: &str, id: &str| {
+        let tree = parse_html(&format!(
+            "{prefix}<html><body style='margin:0;font-family:serif;font-size:11pt'>\
+             <p id=p style='margin:0'><span style='font-size:10pt;font-family:Arial'>Best</span>\
+             <span style='font-size:11pt'><o:p></o:p></span></p>\
+             <div id=b style='font-size:20pt'><span style='font-size:10pt'>small</span></div>\
+             <div id=t style='font-size:20pt'>big <span style='font-size:10pt'>small</span></div>\
+             </body></html>"
+        ));
+        let layout = layout_dom(&tree, (800.0, 400.0));
+        layout.rects[&tree.get_element_by_id(id).unwrap()].height
+    };
+    assert_eq!((height("", "p"), height("", "b"), height("", "t")), (15.0, 16.0, 31.0));
+    let standards = "<!DOCTYPE html>";
+    assert_eq!((height(standards, "p"), height(standards, "b"), height(standards, "t")), (17.0, 31.0, 31.0));
+}
+
+/// Table rows are tall enough for their cells' borders, whether a cell holds only text or blocks
+/// (a 1px-bordered 18px-tall cell is 20px tall, as in Chrome).
+#[cfg(feature = "paint")]
+#[test]
+fn table_rows_include_cell_borders() {
+    let tree = parse_html(
+        "<html><body style='margin:0;font:16px serif'>\
+         <table cellspacing=0 cellpadding=0><tr><td id=text style='border:1px solid black'>x</td></tr></table>\
+         <table id=attr border=1 cellspacing=0 cellpadding=0><tr><td id=inset>x</td></tr></table>\
+         <table cellspacing=0 cellpadding=0><tr><td id=padded style='border:5px solid black;padding:3px'>x</td></tr></table>\
+         <table cellspacing=0 cellpadding=0><tr><td id=blocks style='border:5px solid black'><div>x</div><div>y</div></td></tr></table>\
+         </body></html>",
+    );
+    let layout = layout_dom(&tree, (800.0, 400.0));
+    let height = |id: &str| layout.rects[&tree.get_element_by_id(id).unwrap()].height;
+    assert_eq!(height("text"), 20.0);
+    assert_eq!((height("inset"), height("attr")), (20.0, 22.0));
+    assert_eq!(height("padded"), 34.0);
+    assert_eq!(height("blocks"), 46.0);
+}
+
+/// Line boxes holding images or empty inline boxes size like Chrome in both modes: standards mode
+/// keeps the strut (and its descent under a baseline image) and counts empty inline boxes; quirks
+/// mode does neither unless the block holds text directly.
+#[cfg(feature = "paint")]
+#[test]
+fn atomic_and_empty_inline_lines_follow_the_document_mode() {
+    let heights = |prefix: &str| {
+        let tree = parse_html(&format!(
+            "{prefix}<html><body style='margin:0;font:16px serif'>\
+             <div id=i style='font-size:20pt'><img src='x' width=10 height=10 style='display:inline-block'></div>\
+             <div id=w style='font-size:20pt'> <img src='x' width=10 height=10> </div>\
+             <div id=big><img src='x' width=10 height=100></div>\
+             <div id=mid><img src='x' width=10 height=100 style='vertical-align:middle'></div>\
+             <p id=e style='margin:0'><span style='font-size:10pt'>Best</span><span style='font-size:18pt'></span></p>\
+             </body></html>"
+        ));
+        let layout = layout_dom(&tree, (800.0, 400.0));
+        ["i", "w", "big", "mid", "e"]
+            .map(|id| layout.rects[&tree.get_element_by_id(id).unwrap()].height)
+    };
+    assert_eq!(heights(""), [10.0, 10.0, 100.0, 100.0, 16.0]);
+    assert_eq!(heights("<!DOCTYPE html>"), [31.0, 31.0, 104.0, 100.0, 27.0]);
+}
+
+/// `border-collapse: collapse` shares each border between neighbouring cells and the table edge, with
+/// the wider border winning, so boxes come out the size Chrome gives them.
+#[cfg(feature = "paint")]
+#[test]
+fn collapsed_table_borders_are_shared_between_cells() {
+    let tree = parse_html(
+        "<html><body style='margin:0;font:16px serif'>\
+         <table style='border-collapse:collapse'><tr><td style='border:1px solid #000'>x</td><td style='border:1px solid #000'>y</td></tr><tr><td style='border:1px solid #000'>x</td><td style='border:1px solid #000'>y</td></tr></table>\
+         <table style='border-collapse:collapse;border:3px solid red' cellpadding=0><tr><td style='border:1px solid #000'>x</td><td style='border:5px solid #000'>y</td></tr></table>\
+         <table border=1 style='border-collapse:collapse' cellpadding=4><tr><td>x</td><td>y</td></tr><tr><td>x</td><td>y</td></tr></table>\
+         </body></html>",
+    );
+    let layout = layout_dom(&tree, (800.0, 400.0));
+    let sizes: Vec<(f32, f32)> = tree
+        .descendants(tree.document())
+        .into_iter()
+        .filter(|&id| {
+            tree.borrow_node(id).is_some_and(|n| {
+                n.as_element().is_some_and(|e| matches!(e.local.as_ref(), "table" | "td"))
+            })
+        })
+        .map(|id| (layout.rects[&id].width, layout.rects[&id].height))
+        .collect();
+    // Measured in Chrome.
+    assert_eq!(
+        sizes,
+        [
+            (23.0, 43.0), (11.0, 21.0), (11.0, 21.0), (11.0, 21.0), (11.0, 21.0),
+            (29.0, 28.0), (12.0, 23.0), (13.0, 23.0),
+            (35.0, 55.0), (17.0, 27.0), (17.0, 27.0), (17.0, 27.0), (17.0, 27.0),
+        ]
+    );
+}

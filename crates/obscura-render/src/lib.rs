@@ -281,6 +281,13 @@ pub mod inline {
         TextEngine::new().selected_line_height(style)
     }
 
+    /// Layout-only builds have no face metrics: approximate the strut's depth below the baseline
+    /// as a typical descent (a fifth of the font size) plus half the leading.
+    pub(crate) fn strut_depth_below_baseline(style: &crate::LayoutStyle) -> f32 {
+        let font_size = style.font_size.unwrap_or(16.0);
+        (font_size * 0.2 + (used_line_height(style) - font_size * 1.1) / 2.0).max(0.0)
+    }
+
     pub(crate) fn is_replaced(local: &str) -> bool {
         matches!(
             local,
@@ -1169,6 +1176,10 @@ pub struct LayoutStyle {
     /// consumed by layout; it is zero on `none`/`hidden` sides while this
     /// model retains their specified widths for later cascade declarations.
     pub border_model: BorderModel,
+    /// `border-collapse: collapse` tables: the full resolved border widths a cell paints, centred on
+    /// the grid lines. `border` holds half of them for layout, as in browsers; the table itself
+    /// paints nothing (`Some` all-zero) because its cells paint the shared edges.
+    pub collapsed_paint_border: Option<Edges>,
     /// Border state before the first cascaded physical/logical border
     /// declaration. Logical sides cannot be mapped until inherited direction
     /// is known, so the top-down pass replays `border_cascade_ops` over this
@@ -1310,6 +1321,9 @@ pub struct LayoutStyle {
     /// Inherited `text-align`, represented with the matching horizontal
     /// alignment keywords. Kept separate from flex/grid `align-items`: using
     /// one field for both made `text-align:left` shrink-wrap flex children.
+    /// `left`/`right` are FLEX_START/FLEX_END; the logical `start`/`end` stay
+    /// START/END so they can follow `direction`. Read it through
+    /// [`LayoutStyle::physical_text_align`].
     pub text_align: Option<taffy::AlignItems>,
     /// Computed inherited `text-indent`. Font/viewport-relative lengths are
     /// resolved to pixels during the top-down inheritance pass; percentages
@@ -1782,6 +1796,24 @@ pub(crate) const CB_TRIGGER_ROTATE: u16 = 1 << 8;
 pub(crate) const CB_TRIGGER_SCALE: u16 = 1 << 9;
 
 impl LayoutStyle {
+    /// Physical (left/center/right) text alignment. Resolves the logical
+    /// `start`/`end` keywords, and the initial value `start`, against
+    /// `direction`, so `dir=rtl` content is right-aligned and LTR content is
+    /// left-aligned whatever script its text starts with.
+    pub(crate) fn physical_text_align(&self) -> Option<taffy::AlignItems> {
+        let rtl = self.direction == Some(taffy::Direction::Rtl);
+        let (start, end) = if rtl {
+            (taffy::AlignItems::FLEX_END, taffy::AlignItems::FLEX_START)
+        } else {
+            (taffy::AlignItems::FLEX_START, taffy::AlignItems::FLEX_END)
+        };
+        match self.text_align {
+            None | Some(taffy::AlignItems::START) => Some(start),
+            Some(taffy::AlignItems::END) => Some(end),
+            other => other,
+        }
+    }
+
     /// Whether CSS box sizes compute normally but do not apply to this box's
     /// used geometry. The display value here is post-blockification, so roots,
     /// flex/grid items, floats, and out-of-flow boxes retain applicable sizes.
@@ -2554,7 +2586,7 @@ pub(crate) fn to_taffy_style(style: &LayoutStyle) -> Style {
     // text-align declaration never changes how flex children are sized.
     let promote_for_alignment = style.display == Display::Block
         && matches!(
-            style.text_align,
+            style.physical_text_align(),
             Some(taffy::AlignItems::CENTER) | Some(taffy::AlignItems::FLEX_END)
         );
 
@@ -2568,7 +2600,7 @@ pub(crate) fn to_taffy_style(style: &LayoutStyle) -> Style {
     };
     if promote_for_alignment {
         s.flex_direction = taffy::FlexDirection::Column;
-        s.align_items = style.text_align;
+        s.align_items = style.physical_text_align();
     }
     if let Some(fd) = style.flex_direction {
         s.flex_direction = fd;
@@ -2664,7 +2696,7 @@ pub(crate) fn to_taffy_style(style: &LayoutStyle) -> Style {
         // aligns each line of an inline-block's internal formatting context;
         // map that inherited value onto the row axis without affecting how
         // the atomic box itself participates in its parent's inline flow.
-        s.justify_content = match style.text_align {
+        s.justify_content = match style.physical_text_align() {
             Some(taffy::AlignItems::CENTER) => Some(taffy::JustifyContent::CENTER),
             Some(taffy::AlignItems::FLEX_END) => Some(taffy::JustifyContent::FLEX_END),
             _ => None,

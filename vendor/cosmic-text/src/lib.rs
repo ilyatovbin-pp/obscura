@@ -96,6 +96,8 @@ extern crate alloc;
 #[cfg(not(any(feature = "std", feature = "no_std")))]
 compile_error!("Either the `std` or `no_std` feature must be enabled");
 
+/// Re-exported so callers can pass a paragraph base direction (`BufferLine::set_bidi_level`).
+pub use unicode_bidi;
 pub use self::attrs::*;
 mod attrs;
 

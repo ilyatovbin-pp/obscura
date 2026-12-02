@@ -5535,34 +5535,73 @@ fn paint_laid_dom_scrolled(
                 // clip-intersected, so none of this paints outside an
                 // overflow:hidden clip.
                 if !painted && name.local.as_ref() == "img" {
-                    match node.get_attribute("alt") {
-                        Some(alt) if !alt.trim().is_empty() => {
+                    // Chrome's broken image: alt="" paints nothing; otherwise the
+                    // 16x16 broken-image icon, inside a 1px silver frame when the
+                    // image has an authored size or alt text, followed by the alt
+                    // text in the element's own font.
+                    let alt = node.get_attribute("alt").map(|alt| alt.trim().to_owned());
+                    if alt.as_deref() != Some("") {
+                        let sized = node.get_attribute("width").is_some()
+                            || node.get_attribute("height").is_some()
+                            || style.width != crate::Dimension::Auto
+                            || style.height != crate::Dimension::Auto
+                            || alt.is_some();
+                        let transform = raster_transform(raster_scale);
+                        let inset = if sized && rect.width >= 2.0 && rect.height >= 2.0 {
+                            let mut frame = Paint::default();
+                            frame.set_color(Color::from_rgba8(0xC0, 0xC0, 0xC0, 0xFF));
+                            for (x, y, w, h) in [
+                                (rect.x, rect.y, rect.width, 1.0),
+                                (rect.x, rect.y + rect.height - 1.0, rect.width, 1.0),
+                                (rect.x, rect.y, 1.0, rect.height),
+                                (rect.x + rect.width - 1.0, rect.y, 1.0, rect.height),
+                            ] {
+                                if let Some(edge) = Rect::from_xywh(x, y, w, h) {
+                                    pixmap.fill_rect(edge, &frame, transform, element_clip_mask);
+                                }
+                            }
+                            2.0
+                        } else {
+                            0.0
+                        };
+                        let icon_fits = rect.width >= 16.0 + 2.0 * inset
+                            && rect.height >= 16.0 + 2.0 * inset;
+                        if icon_fits {
+                            if let Some(icon) = broken_image_icon() {
+                                pixmap.draw_pixmap(
+                                    0,
+                                    0,
+                                    icon.as_ref(),
+                                    &tiny_skia::PixmapPaint::default(),
+                                    transform.pre_translate(rect.x + inset, rect.y + inset),
+                                    element_clip_mask,
+                                );
+                            }
+                        }
+                        if let Some(alt) = alt.filter(|alt| !alt.is_empty()) {
+                            let text_x = rect.x + inset + if icon_fits { 16.0 } else { 0.0 };
+                            // The alt text stays inside the image box, as in Chrome.
+                            let clip = Some(match clip {
+                                Some(outer) => outer.intersect(&rect).unwrap_or(crate::Rect {
+                                    width: 0.0,
+                                    height: 0.0,
+                                    ..rect
+                                }),
+                                None => rect,
+                            });
                             laid.text_engine.paint_direct_text(
                                 &mut pixmap,
                                 &alt,
-                                rect.x,
-                                rect.y,
-                                [0, 0, 0, 255],
-                                12.0,
-                                None,
+                                text_x,
+                                rect.y + inset,
+                                style.color.unwrap_or([0, 0, 0, 255]),
+                                style.font_size.unwrap_or(16.0),
+                                Some(style),
                                 false,
                                 clip,
                                 element_clip_mask,
                                 raster_scale,
                             );
-                        }
-                        Some(_) => {}
-                        None => {
-                            if visible_rect.width >= 4.0 && visible_rect.height >= 4.0 {
-                                let mut ph = Paint::default();
-                                ph.set_color(Color::from_rgba8(0xE9, 0xEA, 0xEC, 0xFF));
-                                pixmap.fill_rect(
-                                    box_rect,
-                                    &ph,
-                                    raster_transform(raster_scale),
-                                    None,
-                                );
-                            }
                         }
                     }
                 }
@@ -6058,6 +6097,24 @@ fn paint_laid_dom_scrolled(
     }
 
     Some(pixmap)
+}
+
+/// Chromium's 16x16 broken-image icon (Chromium is BSD-licensed), premultiplied once.
+fn broken_image_icon() -> Option<&'static Pixmap> {
+    static ICON: std::sync::OnceLock<Option<Pixmap>> = std::sync::OnceLock::new();
+    ICON.get_or_init(|| {
+        let rgba = image::load_from_memory(include_bytes!("broken_image_icon.png")).ok()?.to_rgba8();
+        let (width, height) = rgba.dimensions();
+        let mut raw = rgba.into_raw();
+        for pixel in raw.chunks_mut(4) {
+            let alpha = u16::from(pixel[3]);
+            for channel in &mut pixel[..3] {
+                *channel = ((u16::from(*channel) * alpha + 127) / 255) as u8;
+            }
+        }
+        Pixmap::from_vec(raw, tiny_skia::IntSize::from_wh(width, height)?)
+    })
+    .as_ref()
 }
 
 fn raster_transform(scale: f32) -> Transform {
@@ -6757,11 +6814,28 @@ fn paint_css_border(
     mask: Option<&tiny_skia::Mask>,
     raster_scale: f32,
 ) {
+    // A collapsed-border cell paints its whole resolved border centred on the grid line: its
+    // layout box only holds the inner half, so grow the painted box by the outer half.
+    let painted = style.collapsed_paint_border.unwrap_or(style.border);
+    let collapsed_rect;
+    let rect = if style.collapsed_paint_border.is_some() {
+        let left = painted.left - style.border.left;
+        let top = painted.top - style.border.top;
+        collapsed_rect = crate::Rect {
+            x: rect.x - left,
+            y: rect.y - top,
+            width: rect.width + left + painted.right - style.border.right,
+            height: rect.height + top + painted.bottom - style.border.bottom,
+        };
+        &collapsed_rect
+    } else {
+        rect
+    };
     let widths = crate::Sides {
-        top: style.border.top,
-        right: style.border.right,
-        bottom: style.border.bottom,
-        left: style.border.left,
+        top: painted.top,
+        right: painted.right,
+        bottom: painted.bottom,
+        left: painted.left,
     };
     if widths.as_array().iter().all(|width| *width <= 0.0) {
         return;
@@ -7966,6 +8040,36 @@ fn fetch_font_bytes(
     fetch_bytes_with_kind(src, base_url, cache, true)
 }
 
+/// WHATWG "forgiving-base64 decode", as Chromium applies to data: URLs: the
+/// payload is percent-decoded, ASCII whitespace is dropped and missing `=`
+/// padding is tolerated. Strict decoding failed on the line breaks MIME puts
+/// in every base64 body, so inline email images (QR codes, logos) vanished.
+fn forgiving_base64_decode(data: &str) -> Option<Vec<u8>> {
+    use base64::Engine;
+    let mut bytes: Vec<u8> = percent_decode(data)
+        .into_iter()
+        .filter(|b| !matches!(b, b'\t' | b'\n' | 0x0C | b'\r' | b' '))
+        .collect();
+    if bytes.len() % 4 == 0 {
+        for _ in 0..2 {
+            if bytes.last() == Some(&b'=') {
+                bytes.pop();
+            }
+        }
+    }
+    if bytes.len() % 4 == 1 {
+        return None;
+    }
+    base64::engine::general_purpose::GeneralPurpose::new(
+        &base64::alphabet::STANDARD,
+        base64::engine::GeneralPurposeConfig::new()
+            .with_decode_allow_trailing_bits(true)
+            .with_decode_padding_mode(base64::engine::DecodePaddingMode::RequireNone),
+    )
+    .decode(bytes)
+    .ok()
+}
+
 fn fetch_bytes_with_kind(
     src: &str,
     base_url: Option<&str>,
@@ -7978,9 +8082,8 @@ fn fetch_bytes_with_kind(
         // Data-backed SVGs and web fonts may be base64 or percent-escaped.
         // Decode from the encoding label rather than assuming every data URI
         // is base64.
-        let bytes = if meta.contains("base64") {
-            use base64::Engine;
-            base64::engine::general_purpose::STANDARD.decode(data).ok()
+        let bytes = if meta.to_ascii_lowercase().contains("base64") {
+            forgiving_base64_decode(data)
         } else {
             Some(percent_decode(data))
         }?;
@@ -10142,7 +10245,7 @@ fn paint_positioned_pseudo(
                 _ => rect.x + style.padding.left,
             }
         } else {
-            match style.text_align {
+            match style.physical_text_align() {
                 Some(taffy::AlignItems::CENTER) => rect.x + (rect.width - text_width) / 2.0,
                 Some(taffy::AlignItems::FLEX_END | taffy::AlignItems::END) => {
                     rect.x + rect.width - style.padding.right - text_width
@@ -10233,9 +10336,26 @@ fn collect_image_intrinsics(
             intrinsic.width = intrinsic.width.map(|width| width / density);
             intrinsic.height = intrinsic.height.map(|height| height / density);
             out.insert(nid, intrinsic);
+        } else if is_html_image {
+            if let Some(broken) = broken_image_intrinsic(tree, nid) {
+                out.insert(nid, broken);
+            }
         }
     }
     (out, selected)
+}
+
+/// The box browsers give an `<img>` whose resource failed: Chrome's 16x16 broken-image icon
+/// (square, so a lone `width` makes it square too) when `alt` is missing, nothing for `alt=""`,
+/// and roughly the alt text's own inline size otherwise (painted as text by the img fallback).
+fn broken_image_intrinsic(tree: &DomTree, nid: obscura_dom::tree::NodeId) -> Option<crate::ReplacedIntrinsic> {
+    let alt = tree.with_node(nid, |node| node.get_attribute("alt").map(str::to_owned)).flatten();
+    let (width, height) = match alt.as_deref().map(str::trim) {
+        None => (16.0, 16.0),
+        Some("") => return None,
+        Some(text) => (text.chars().count() as f32 * 9.0, 18.0),
+    };
+    Some(crate::ReplacedIntrinsic { width: Some(width), height: Some(height), ratio: Some(width / height) })
 }
 
 /// Add intrinsic metadata for CSS `content:url(...)` images after the first
@@ -12545,6 +12665,45 @@ mod tests {
     use crate::dom::layout_dom_with_web_fonts;
     use obscura_dom::tree::ShadowRootMode;
     use obscura_dom::tree_sink::parse_html;
+
+    const TWO_BY_THREE_PNG_BASE64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAADCAYAAAC56t6BAAAAFklEQVR4nGP8z8Dwn4GBgYGJAQrgDAAxOwIE7x6DkQAAAABJRU5ErkJggg==";
+
+    #[test]
+    fn forgiving_base64_accepts_mime_line_breaks_and_missing_padding() {
+        use base64::Engine;
+        let expected = base64::engine::general_purpose::STANDARD.decode(TWO_BY_THREE_PNG_BASE64).unwrap();
+        let wrapped: String = TWO_BY_THREE_PNG_BASE64
+            .as_bytes()
+            .chunks(19)
+            .map(|chunk| std::str::from_utf8(chunk).unwrap())
+            .collect::<Vec<_>>()
+            .join("\r\n ");
+        assert_eq!(forgiving_base64_decode(&wrapped).unwrap(), expected);
+        assert_eq!(forgiving_base64_decode(TWO_BY_THREE_PNG_BASE64.trim_end_matches('=')).unwrap(), expected);
+        assert_eq!(forgiving_base64_decode(&TWO_BY_THREE_PNG_BASE64.replacen("A", "%0AA", 3)).unwrap(), expected);
+        assert!(forgiving_base64_decode("abcde").is_none(), "length 1 mod 4 is invalid");
+    }
+
+    #[test]
+    fn line_wrapped_base64_data_image_renders_like_chrome() {
+        // Email bodies keep MIME line wrapping inside inline images (QR codes);
+        // strict base64 rejected them and the image vanished.
+        let wrapped = TWO_BY_THREE_PNG_BASE64
+            .as_bytes()
+            .chunks(20)
+            .map(|chunk| std::str::from_utf8(chunk).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let tree = parse_html(&format!(
+            "<html><body style='margin:0'><img id=qr src=\"data:image/png;base64,{wrapped}\"></body></html>"
+        ));
+        let prepared = prepare_dom(&tree, (400.0, 100.0), None, &mut RenderResourceCache::default())
+            .expect("prepared render");
+        let rect = prepared
+            .document_rect(tree.get_element_by_id("qr").unwrap())
+            .expect("image geometry");
+        assert_eq!((rect.width, rect.height), (2.0, 3.0));
+    }
 
     #[test]
     fn hit_testing_excludes_bottom_and_right_box_edges() {
@@ -19109,7 +19268,9 @@ mod tests {
                 .lock()
                 .expect("font loads")
                 .push(url.to_string());
-            (url == "https://example.test/fonts/fixture.ttf").then(|| SERIF_FONT_BYTES.to_vec())
+            // Monospace, so it differs from the unknown-family fallback, which
+            // is now the serif UA default like Chromium.
+            (url == "https://example.test/fonts/fixture.ttf").then(|| MONO_FONT_BYTES.to_vec())
         });
         let prepared = prepare_dom_with_dynamic_fonts(
             &tree,
@@ -21092,3 +21253,4 @@ mod tests {
         }
     }
 }
+
