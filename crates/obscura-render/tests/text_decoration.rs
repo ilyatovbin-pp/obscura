@@ -189,3 +189,36 @@ fn transparent_pseudo_state_layer_does_not_paint() {
     assert!(blue("0") < 400, "only the text is blue ({})", blue("0"));
     assert!(blue("1") > 1500, "an opaque layer still paints ({})", blue("1"));
 }
+
+/// Every animation in an element's list runs: the second one (a slide-up after a fade) lands too.
+#[test]
+fn second_css_animation_in_the_list_is_applied() {
+    let tree = parse_html(
+        "<html><head><style>@keyframes fade{from{opacity:0}to{opacity:1}} @keyframes slide{from{transform:translateY(40px)}to{transform:translateY(0)}}\
+         .t{position:absolute;top:0;left:0;width:20px;height:20px;background:#f00;transform:translateY(40px);animation:fade .2s linear .2s both,slide .4s ease .2s both}</style></head>\
+         <body style='margin:0;background:#fff'><div class=t></div></body></html>",
+    );
+    let pix = obscura_render::paint_dom_scrolled_at_animation_time(
+        &tree, (60.0, 80.0), None, (0.0, 0.0), obscura_render::AnimationSampleTime { milliseconds: 2000.0 },
+    ).unwrap();
+    let red = |y: u32| { let p = pix.pixel(10, y).unwrap(); p.red() > 200 && p.green() < 60 };
+    assert!(red(5), "slid back to the top");
+    assert!(!red(50), "not left at translateY(40px)");
+}
+
+/// Positioned boxes with `z-index: auto` share the z-index-0 band with fixed boxes and paint in
+/// tree order, so a relative card paints over an earlier fixed full-page background (Microsoft's
+/// sign-in card).
+#[test]
+fn relative_box_paints_over_an_earlier_fixed_background() {
+    let pixmap = render(
+        "<div style='position:fixed;top:0;left:0;right:0;bottom:0;background:#f00'></div>\
+         <div style='position:absolute;width:100%;height:100%'>\
+         <div style='position:relative;width:100px;height:100px;margin:50px;background:#fff'>\
+         <div style='position:absolute;z-index:-1;inset:0;background:#fff;opacity:0'></div></div></div>",
+    );
+    let inside = pixmap.pixel(80, 80).unwrap();
+    let outside = pixmap.pixel(300, 150).unwrap();
+    assert_eq!((inside.red(), inside.green(), inside.blue()), (255, 255, 255));
+    assert_eq!((outside.red(), outside.green(), outside.blue()), (255, 0, 0));
+}

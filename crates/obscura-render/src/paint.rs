@@ -4635,9 +4635,20 @@ fn paint_laid_dom_scrolled(
         tree,
         paint_root.unwrap_or_else(|| tree.document()),
     ));
+    // CSS paints positioned boxes with `z-index: auto` in the same band as z-index 0 stacking
+    // contexts (fixed boxes included), in tree order. Collect each outermost such subtree into one
+    // z=0 group so a later relative box paints above an earlier fixed one (Microsoft's sign-in card
+    // over its fixed background); stacking contexts inside it still get their own layers.
+    let mut positioned_group: Option<(usize, std::collections::HashSet<obscura_dom::tree::NodeId>)> = None;
     for nid in paint_nodes.iter().copied() {
         if consumed.contains(&nid) {
             continue;
+        }
+        if positioned_group
+            .as_ref()
+            .is_some_and(|(_, members)| !members.contains(&nid))
+        {
+            positioned_group = None;
         }
         let is_opacity_root = suppress_opacity_for != Some(nid)
             && laid
@@ -4662,6 +4673,10 @@ fn paint_laid_dom_scrolled(
             match z {
                 Some(z) if z < 0 => neg_layers.push((z, vec![nid])),
                 Some(z) => pos_layers.push((z, vec![nid])),
+                None if positioned_group.is_some() => {
+                    let index = positioned_group.as_ref().map_or(0, |(index, _)| *index);
+                    pos_layers[index].1.push(nid);
+                }
                 None if is_float_root => float_layers.push(nid),
                 None => normal.push(nid),
             }
@@ -4676,6 +4691,19 @@ fn paint_laid_dom_scrolled(
             } else {
                 pos_layers.push((z, vec![nid]));
             }
+        } else if let Some((index, _)) = positioned_group.as_ref() {
+            pos_layers[*index].1.push(nid);
+            if is_float_root {
+                consumed.extend(crate::dom::rendered_descendants(tree, nid));
+            }
+        } else if paint_root != Some(nid)
+            && laid.styles.get(&nid).is_some_and(|style| {
+                style.position.is_some() && !style.position_fixed && !style.position_sticky
+            })
+        {
+            pos_layers.push((0, vec![nid]));
+            let members = crate::dom::rendered_descendants(tree, nid).into_iter().collect();
+            positioned_group = Some((pos_layers.len() - 1, members));
         } else if is_float_root {
             consumed.insert(nid);
             consumed.extend(crate::dom::rendered_descendants(tree, nid));

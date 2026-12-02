@@ -1503,6 +1503,10 @@ pub struct LayoutStyle {
     /// before author `!important`, matching the animation cascade origin.
     pub animation_name: Option<String>,
     pub animation_timing: AnimationTiming,
+    /// Every entry of the `animation-*` lists. `animation_name` / `animation_timing` keep the first
+    /// for the timeline; the rest are sampled at the same local time (a list's animations all start
+    /// together), so `animation: fade 0.2s, slide-up 0.4s` also lands its slide.
+    pub animation_lists: AnimationLists,
     /// Computed `transition-property` / `-duration` / `-delay` lists, serialized like Chrome
     /// (`opacity, transform`, `0.25s, 1s`). Exposed to script so transition events can be emulated.
     pub transition_property: Option<String>,
@@ -2088,6 +2092,37 @@ pub enum AnimationPlayState {
 /// Timing fields for the first CSS animation. Milliseconds are used
 /// internally so `s`, `ms`, negative delays, and calculated stagger values
 /// share one unit.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AnimationLists {
+    pub names: Vec<String>,
+    pub durations_ms: Vec<f32>,
+    pub delays_ms: Vec<f32>,
+    pub iterations: Vec<f32>,
+    pub fills: Vec<AnimationFillMode>,
+    pub directions: Vec<AnimationDirection>,
+}
+
+impl AnimationLists {
+    /// The second and later animations with their own timing (shorter lists repeat, as in CSS).
+    pub fn extra_animations(&self) -> Vec<(String, AnimationTiming)> {
+        fn pick<T: Copy>(list: &[T], index: usize, default: T) -> T {
+            if list.is_empty() { default } else { list[index % list.len()] }
+        }
+        let base = AnimationTiming::default();
+        self.names.iter().enumerate().skip(1)
+            .filter(|(_, name)| !name.eq_ignore_ascii_case("none"))
+            .map(|(i, name)| (name.clone(), AnimationTiming {
+                duration_ms: pick(&self.durations_ms, i, base.duration_ms),
+                delay_ms: pick(&self.delays_ms, i, base.delay_ms),
+                iteration_count: pick(&self.iterations, i, base.iteration_count),
+                direction: pick(&self.directions, i, base.direction),
+                fill_mode: pick(&self.fills, i, base.fill_mode),
+                play_state: base.play_state,
+            }))
+            .collect()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AnimationTiming {
     pub duration_ms: f32,

@@ -881,7 +881,72 @@ fn unitless_math_tokens<'i, 't>(
     Ok(())
 }
 
+/// Keep every entry of the animation lists (see `AnimationLists`).
+fn record_animation_lists(style: &mut LayoutStyle, name: &str, value: &str) {
+    let lists = &mut style.animation_lists;
+    let wide = matches!(value.trim().to_ascii_lowercase().as_str(), "initial" | "inherit" | "unset" | "revert" | "revert-layer");
+    let items: Vec<String> = split_top_level(value, ',').into_iter().map(|item| item.trim().to_ascii_lowercase()).collect();
+    match name {
+        "animation" => {
+            *lists = crate::AnimationLists::default();
+            if wide { return; }
+            for item in split_top_level(value, ',') {
+                let (mut item_name, mut timing, mut times) = ("none".to_string(), crate::AnimationTiming::default(), 0);
+                for token in split_ws_paren(item.trim()) {
+                    let lower = token.to_ascii_lowercase();
+                    if let Some(time) = parse_animation_time_ms(&lower) {
+                        if times == 0 { timing.duration_ms = time } else { timing.delay_ms = time }
+                        times += 1;
+                    } else if let Some(direction) = parse_animation_direction(&lower) {
+                        timing.direction = direction;
+                    } else if let Some(fill) = parse_animation_fill_mode(&lower) {
+                        timing.fill_mode = fill;
+                    } else if parse_animation_play_state(&lower).is_some() {
+                    } else if let Some(count) = parse_animation_iteration_count(&lower) {
+                        timing.iteration_count = count;
+                    } else if !(matches!(lower.as_str(), "linear" | "ease" | "ease-in" | "ease-out" | "ease-in-out" | "step-start" | "step-end")
+                        || lower.starts_with("cubic-bezier(") || lower.starts_with("steps(") || lower.starts_with("linear("))
+                    {
+                        item_name = token.to_string();
+                    }
+                }
+                lists.names.push(item_name);
+                lists.durations_ms.push(timing.duration_ms);
+                lists.delays_ms.push(timing.delay_ms);
+                lists.iterations.push(timing.iteration_count);
+                lists.fills.push(timing.fill_mode);
+                lists.directions.push(timing.direction);
+            }
+        }
+        "animation-name" => lists.names = if wide { Vec::new() } else { split_top_level(value, ',').into_iter().map(|item| item.trim().to_string()).collect() },
+        "animation-duration" => lists.durations_ms = if wide { Vec::new() } else { items.iter().filter_map(|item| parse_animation_time_ms(item)).collect() },
+        "animation-delay" => lists.delays_ms = if wide { Vec::new() } else { items.iter().filter_map(|item| parse_animation_time_ms(item)).collect() },
+        "animation-iteration-count" => lists.iterations = if wide { Vec::new() } else { items.iter().filter_map(|item| parse_animation_iteration_count(item)).collect() },
+        "animation-fill-mode" => lists.fills = if wide { Vec::new() } else { items.iter().filter_map(|item| parse_animation_fill_mode(item)).collect() },
+        "animation-direction" => lists.directions = if wide { Vec::new() } else { items.iter().filter_map(|item| parse_animation_direction(item)).collect() },
+        _ => {}
+    }
+}
+
 fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
+    if name.starts_with("animation") {
+        record_animation_lists(style, name, value);
+    }
+    // These longhands are stored for one image layer. A list whose layers all repeat the same
+    // value (Microsoft's `background-size: cover, cover`) means that value for that layer.
+    if matches!(
+        name,
+        "background-size" | "background-position" | "background-repeat" | "background-origin"
+    ) {
+        let layers = split_top_commas(value);
+        if layers.len() > 1
+            && layers
+                .iter()
+                .all(|layer| layer.trim().eq_ignore_ascii_case(layers[0].trim()))
+        {
+            return apply_value(style, name, layers[0].trim());
+        }
+    }
     match name {
         "direction" => {
             match value.trim().to_ascii_lowercase().as_str() {
@@ -1246,7 +1311,18 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
                     && style.background_radial_gradient.is_none()
                     && style.background_conic_gradient.is_none()
                 {
-                    style.background_color = parse_color_for_scheme(value, style.color_scheme_dark);
+                    style.background_color = parse_color_for_scheme(value, style.color_scheme_dark)
+                        .or_else(|| {
+                            // The color may be any component of the final layer
+                            // (`center/cover no-repeat url(a.png) #F6F8F0`).
+                            let layers = split_top_commas(value);
+                            split_ws_paren(layers.last().copied().unwrap_or(value))
+                                .into_iter()
+                                .filter(|token| !token.contains('(') || is_complete_color_token(token))
+                                .find_map(|token| {
+                                    parse_color_for_scheme(token.trim(), style.color_scheme_dark)
+                                })
+                        });
                 }
                 style.background_image = parse_url(value);
                 style.background_size = None;
@@ -8850,8 +8926,24 @@ fn background_size_expression(value: &str) -> Option<String> {
             _ => {}
         }
     }
-    let size = size[..end].trim();
-    (!size.is_empty()).then(|| size.to_string())
+    // `<position> / <size>` is followed by the layer's other components (`center/cover
+    // no-repeat url(a.png) #fff`); keep only the one or two size tokens.
+    let mut tokens = Vec::new();
+    for token in split_ws_paren(size[..end].trim()) {
+        let lower = token.to_ascii_lowercase();
+        let is_size = lower == "auto"
+            || lower.starts_with("calc(")
+            || lower.starts_with("min(")
+            || lower.starts_with("max(")
+            || lower.starts_with("clamp(")
+            || lower.starts_with("var(")
+            || lower.starts_with(|c: char| c.is_ascii_digit() || c == '.' || c == '-' || c == '+');
+        if lower == "cover" || lower == "contain" || !is_size || tokens.len() == 2 {
+            break;
+        }
+        tokens.push(token);
+    }
+    (!tokens.is_empty()).then(|| tokens.join(" "))
 }
 
 /// Parse the first layer of `background-position`.
@@ -10918,6 +11010,30 @@ mod tests {
         assert_eq!(cover.background_size_fit, Some(crate::ObjectFit::Cover));
         let contain = compute_style("div", Some("background-size:contain"));
         assert_eq!(contain.background_size_fit, Some(crate::ObjectFit::Contain));
+        for value in [
+            "no-repeat #0f0",
+            "url(a.png) #0f0",
+            "center/cover no-repeat url(a.png) #0f0",
+            "url(a.png) no-repeat, rgb(0, 255, 0)",
+        ] {
+            let s = compute_style("div", Some(&format!("background:{value}")));
+            assert_eq!(s.background_color, Some([0, 255, 0, 255]), "{value}");
+        }
+        let shorthand_cover = compute_style(
+            "div",
+            Some("background:center/cover no-repeat url(a.png) #F6F8F0"),
+        );
+        assert_eq!(shorthand_cover.background_size_fit, Some(crate::ObjectFit::Cover));
+        assert_eq!(shorthand_cover.background_size_expression, None);
+        let shorthand_lengths =
+            compute_style("div", Some("background:url(a.png) 0 0/20px 10px no-repeat #fff"));
+        assert_eq!(shorthand_lengths.background_size_expression.as_deref(), Some("20px 10px"));
+        let repeated_layers = compute_style(
+            "div",
+            Some("background-image:url(bg.svg);background-repeat:no-repeat,no-repeat;background-size:cover,cover"),
+        );
+        assert_eq!(repeated_layers.background_size_fit, Some(crate::ObjectFit::Cover));
+        assert_eq!(repeated_layers.background_repeat, Some((false, false)));
         let contextual = compute_style(
             "a",
             Some("background:url(icon.svg) no-repeat 0 50% / calc(100% - 2rem) auto"),

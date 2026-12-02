@@ -10056,14 +10056,31 @@ fn apply_table_row_geometry(
             }
         }
 
+        // An absolutely positioned percentage-height table only gets its definite height in a
+        // later layout (it is first laid out against its static parent), so its unstyled rows stay
+        // flexible: measured height as the minimum, then share any extra. In-flow tables keep
+        // their measured rows (QR_dark's nested `height:11.12%` signature table).
+        let percent_height = table_dom
+            .and_then(|dom_id| styles.get(&dom_id))
+            .is_some_and(|style| {
+                matches!(style.height, crate::Dimension::Percent(_))
+                    && matches!(style.position, Some(taffy::Position::Absolute))
+            });
+        let any_unstyled = row_minimums.iter().any(Option::is_none);
         if let Ok(current) = taffy_tree.style(table_node) {
             let mut fixed = current.clone();
             fixed.grid_template_rows = row_heights
                 .iter()
-                .map(|height| {
+                .enumerate()
+                .map(|(index, height)| {
+                    let flexible = percent_height && (row_minimums[index].is_none() || !any_unstyled);
                     taffy::GridTemplateComponent::Single(taffy::MinMax {
                         min: taffy::MinTrackSizingFunction::length(*height),
-                        max: taffy::MaxTrackSizingFunction::length(*height),
+                        max: if flexible {
+                            taffy::MaxTrackSizingFunction::fr(height.max(1.0))
+                        } else {
+                            taffy::MaxTrackSizingFunction::length(*height)
+                        },
                     })
                 })
                 .collect();
@@ -10196,11 +10213,14 @@ fn apply_table_cell_block_alignment(
         {
             continue;
         }
-        let is_cell = tree.borrow_node(dom_id).map_or(false, |dom_node| {
+        let is_native_cell = tree.borrow_node(dom_id).map_or(false, |dom_node| {
             dom_node.as_element().map_or(false, |element| {
                 matches!(element.local.as_ref(), "td" | "th")
             })
         });
+        // `display: table-cell` boxes align their content too (Microsoft's sign-in page centers its
+        // card in a `div.middle { display: table-cell; vertical-align: middle }`).
+        let is_cell = is_native_cell || style.is_table_cell_box;
         if !is_cell
             || taffy_tree
                 .children(node)
@@ -10224,9 +10244,32 @@ fn apply_table_cell_block_alignment(
         } else {
             layout.size.height
         };
-        aligned.size.height = length(declared_height);
+        // A CSS table cell stays auto-height and stretches to its row, which may still grow in a
+        // later layout (a percentage-height table); pinning it would freeze the current height.
+        if is_native_cell {
+            aligned.size.height = length(declared_height);
+        }
         let is_middle = style.vertical_align == Some(crate::VerticalAlign::Middle);
         if aligned.flex_direction == taffy::FlexDirection::Column {
+            // The cell's content is block flow, where vertical `auto` margins compute to 0; in the
+            // flex emulation they would instead soak up the free space and defeat the alignment.
+            for child in taffy_tree.children(node).unwrap_or_default() {
+                let Ok(child_style) = taffy_tree.style(child) else {
+                    continue;
+                };
+                let (top_auto, bottom_auto) =
+                    (child_style.margin.top.is_auto(), child_style.margin.bottom.is_auto());
+                if top_auto || bottom_auto {
+                    let mut child_style = child_style.clone();
+                    if top_auto {
+                        child_style.margin.top = taffy::LengthPercentageAuto::length(0.0);
+                    }
+                    if bottom_auto {
+                        child_style.margin.bottom = taffy::LengthPercentageAuto::length(0.0);
+                    }
+                    let _ = taffy_tree.set_style(child, child_style);
+                }
+            }
             aligned.justify_content = Some(if is_middle {
                 taffy::JustifyContent::CENTER
             } else {
@@ -12239,8 +12282,10 @@ fn build_table(
         let ignorable = |child: NodeId| {
             styles.get(&child).is_some_and(|style| style.display == crate::Display::None
                 || matches!(style.position, Some(taffy::Position::Absolute)))
+                // Comments (Knockout's `<!-- ko -->` markers) and blank text are not table content.
                 || tree.with_node(child, |node| !node.is_element()
-                    && css_blank(&tree.text_content(child))).unwrap_or(false)
+                    && (!matches!(node.data, obscura_dom::tree::NodeData::Text { .. })
+                        || css_blank(&tree.text_content(child)))).unwrap_or(false)
         };
         let all_rendered_children_are_cells = flattened.iter().all(|child|
             ignorable(*child) || styles.get(child).is_some_and(|style| style.is_table_cell_box));
@@ -13597,7 +13642,13 @@ fn build(
     if style.width == crate::Dimension::Auto && is_in_flow_block_level(style) {
         let parent_style = rendered_parent(tree, id).and_then(|parent| styles.get(&parent));
         if parent_style
-            .is_some_and(|parent| parent.is_inline_block && parent.width != crate::Dimension::Auto)
+            .is_some_and(|parent| {
+                // Only a real inline-block: inline-flex/inline-grid items size by their own
+                // formatting context (office.com's `inline-flex; width:100%` "Open Word" row).
+                parent.is_inline_block
+                    && parent.display == crate::Display::Inline
+                    && parent.width != crate::Dimension::Auto
+            })
         {
             taffy_style.size.width = taffy::Dimension::percent(1.0);
         }
@@ -16185,18 +16236,39 @@ fn build_children_with_float_zone(
             // blocks of the ancestor BFC. A matching `clear` or any remaining
             // direct full-width sibling keeps the old containing row, since
             // that content explicitly terminates the local float zone.
+            // A clearfix `::after` (`clear: both`) keeps the float inside its parent.
             let can_escape = zone_end == dom_children.len()
+                && !parent_has_clearfix
                 && styles
                     .get(&parent_id)
                     .map(|style| !establishes_block_formatting_context(style))
                     .unwrap_or(false);
             let row_float = if can_escape {
+                // An auto-width wrapper is an indefinite basis, so a percentage-width float
+                // inside it shrank to fit (Microsoft's `.col-md-24 { float:left; width:100% }`
+                // email field). Give the wrapper the float's percentage of the containing block
+                // and let the float fill it.
+                let float_percent = styles
+                    .get(&dom_children[float_idx])
+                    .and_then(|style| match style.width {
+                        crate::Dimension::Percent(value) if style.size_expressions[0].is_none() => {
+                            Some(value)
+                        }
+                        _ => None,
+                    });
+                if float_percent.is_some() {
+                    if let Ok(current) = taffy_tree.style(float_id) {
+                        let mut filled = current.clone();
+                        filled.size.width = taffy::Dimension::percent(1.0);
+                        let _ = taffy_tree.set_style(float_id, filled);
+                    }
+                }
                 let wrapper_style = taffy::Style {
                     display: taffy::style::Display::Block,
                     flex_grow: 0.0,
                     flex_shrink: 0.0,
                     size: taffy::Size {
-                        width: taffy::Dimension::auto(),
+                        width: float_percent.map_or(taffy::Dimension::auto(), taffy::Dimension::percent),
                         height: taffy::Dimension::length(0.0),
                     },
                     ..Default::default()

@@ -6214,3 +6214,101 @@ fn css_table_with_percent_height_centers_its_middle_cell() {
     assert_eq!((r("c").x, r("c").y), (292.0, 930.0));
     assert_eq!((r("f").x, r("f").y), (924.0, 2132.0));
 }
+
+#[cfg(feature = "paint")]
+#[test]
+fn css_table_ignores_comment_children() {
+    let tree = parse_html(
+        "<!DOCTYPE html><html><head><style>html,body{height:100%;margin:0} .outer{display:table;position:absolute;height:100%;width:100%}\
+         .row{display:table-row} .middle{display:table-cell;vertical-align:middle} .card{width:440px;height:300px;margin:auto}</style></head>\
+         <body><div class=outer><!-- ko if: x --><div class=row><!-- ko --><div class=middle><div id=c class=card>x</div></div><!-- /ko --></div><!-- /ko --></div></body></html>",
+    );
+    let layout = layout_dom(&tree, (1024.0, 2160.0));
+    let card = layout.rects[&tree.get_element_by_id("c").unwrap()];
+    assert_eq!((card.x, card.y), (292.0, 930.0), "comment nodes do not break the CSS table");
+}
+
+/// A blank line made by a <br> is as tall as the <br>'s font (and, in standards mode, at least the
+/// block's line height); values measured in Chrome.
+#[cfg(feature = "paint")]
+#[test]
+fn br_blank_lines_take_the_line_height_of_their_font() {
+    let heights = |prefix: &str| {
+        let tree = parse_html(&format!(
+            "{prefix}<html><body style='margin:0;font:16px serif'>\
+             <div id=a><span style='font-size:10pt'>a<br><br><br>b</span></div>\
+             <div id=b><span style='font-size:10pt'>a</span><br style='font-size:10pt'><br style='font-size:10pt'><span style='font-size:10pt'>b</span></div>\
+             <div id=c style='font-size:10pt'>a<br><br>b</div>\
+             <div id=d><span style='font-size:24pt'>a<br><br>b</span></div></body></html>"
+        ));
+        let layout = layout_dom(&tree, (800.0, 600.0));
+        ["a", "b", "c", "d"].map(|id| layout.rects[&tree.get_element_by_id(id).unwrap()].height)
+    };
+    assert_eq!(heights(""), [64.0, 50.0, 48.0, 111.0]);
+    assert_eq!(heights("<!DOCTYPE html>"), [72.0, 54.0, 48.0, 111.0]);
+}
+
+/// Microsoft's sign-in page: an absolutely positioned `display:table` (`height:100%`) inside an
+/// auto-height wrapper, Knockout comments, a `height:100%` row, a `display:table-cell` with
+/// `vertical-align:middle`, and an absolutely positioned footer. The card lands where Chrome puts it.
+#[cfg(feature = "paint")]
+#[test]
+fn absolutely_positioned_percent_table_centers_its_css_cell() {
+    let tree = parse_html(
+        "<!DOCTYPE html><html><head><style>html,body{height:100%;margin:0}\
+         .outer{display:table;position:absolute;height:100%;width:100%}\
+         .row{display:table-row;height:100%} .middle{display:table-cell;vertical-align:middle}\
+         .card{width:440px;height:338px;margin:0 auto} .footer{position:absolute;bottom:0;width:100%;min-height:28px}</style></head>\
+         <body><form><div class=wrap><div class=outer><!-- ko if: x --><!-- /ko -->\
+         <div class=row><div class=middle><div><div id=c class=card>x</div></div></div></div>\
+         <!-- ko --><div class=footer>f</div><!-- /ko --></div></div></form></body></html>",
+    );
+    let layout = layout_dom(&tree, (1024.0, 2160.0));
+    let card = layout.rects[&tree.get_element_by_id("c").unwrap()];
+    assert_eq!((card.x, card.y), (292.0, 911.0));
+}
+
+/// A percentage-width float that is its block's last child resolves its width against the
+/// containing block (Microsoft's `.col-md-24 { float:left; width:100% }` email field).
+#[cfg(feature = "paint")]
+#[test]
+fn trailing_percentage_float_resolves_against_its_containing_block() {
+    let tree = parse_html(
+        "<!DOCTYPE html><html><body style='margin:0'><div style='width:352px'>\
+         <div id=a style='float:left;width:100%;padding:0 2px'>x</div></div></body></html>",
+    );
+    let layout = layout_dom(&tree, (1024.0, 600.0));
+    assert_eq!(layout.rects[&tree.get_element_by_id("a").unwrap()].width, 356.0);
+}
+
+/// A clearfix `::after` contains the float, so the next block is not narrowed beside it.
+#[cfg(feature = "paint")]
+#[test]
+fn clearfix_row_contains_its_trailing_float() {
+    let tree = parse_html(
+        "<!DOCTYPE html><html><head><style>body{margin:0}.row:before,.row:after{content:\" \";display:table}\
+         .row:after{clear:both}.col{float:left;width:100%}</style></head><body><div style='width:352px'>\
+         <div id=r1 class=row><div></div><div class=col style='height:36px'>x</div></div>\
+         <div><div id=r2 class=row><div class=col>y</div></div></div></div></body></html>",
+    );
+    let layout = layout_dom(&tree, (1024.0, 600.0));
+    let r = |id: &str| layout.rects[&tree.get_element_by_id(id).unwrap()];
+    assert_eq!(r("r1").height, 36.0);
+    assert_eq!((r("r2").x, r("r2").y, r("r2").width), (0.0, 36.0, 352.0));
+}
+
+/// Flex items of a definite-width inline-flex shrink-wrap their content like any flex item; only a
+/// real inline-block makes block children fill it (office.com's "Open Word" call to action).
+#[cfg(feature = "paint")]
+#[test]
+fn definite_width_inline_flex_items_keep_their_content_width() {
+    let tree = parse_html(
+        "<!DOCTYPE html><html><body style='margin:0'><div style='width:400px'>\
+         <div style='display:inline-flex;width:100%'><div style='width:31px;height:10px'></div>\
+         <span id=t style='text-align:center'>Open Word</span></div></div></body></html>",
+    );
+    let layout = layout_dom(&tree, (1024.0, 600.0));
+    let text = layout.rects[&tree.get_element_by_id("t").unwrap()];
+    assert_eq!(text.x, 31.0);
+    assert!(text.width < 100.0, "the text item must not stretch: {text:?}");
+}

@@ -1930,7 +1930,10 @@ impl TextEngine {
         } else {
             forced_lines.max(1)
         };
-        let forced_min_height = (forced_lines as f32 * line_h.max(1.0)).max(empty_floor);
+        // Without the block's strut (quirks mode, no direct text) each line, blank <br> lines too,
+        // carries its own height; only a strut makes every line at least the block's line height.
+        let strut_floor = if strut { forced_lines as f32 * line_h.max(1.0) } else { 0.0 };
+        let forced_min_height = strut_floor.max(empty_floor);
         // cosmic-text asserts (an uncatchable process abort) if font size OR
         // line height is 0. `font-size:0` is a common whitespace-collapse trick
         // and drives both to 0, so floor both at 1px here. The glyphs stay
@@ -2037,6 +2040,38 @@ impl TextEngine {
                 for line in buffer.lines.iter_mut() {
                     line.set_bidi_level(bidi_level);
                     line.set_line_height_from_glyphs(glyph_line_height);
+                }
+            }
+            // A blank line made by a <br> is as tall as the <br>'s own font (plus the block's strut
+            // where one applies), not the block's: `<span style="font-size:10pt">a<br><br></span>` in a
+            // 16px block keeps 10pt blank lines, as in Chrome. Long runs of them otherwise drift a
+            // whole email down until its last lines fall off the capture.
+            if spans.len() > 1 || spans.first().is_some_and(|(_, attrs)| attrs.line_height != line_h) {
+                let mut span_starts = Vec::with_capacity(spans.len());
+                let mut offset = 0usize;
+                for (text, attrs) in &spans {
+                    span_starts.push((offset, offset + text.len(), attrs.font_size, attrs.line_height));
+                    offset += text.len();
+                }
+                let mut line_start = 0usize;
+                for line in buffer.lines.iter_mut() {
+                    let len = line.text().len();
+                    if len == 0 {
+                        let owner = span_starts
+                            .iter()
+                            .find(|(start, end, _, _)| *start <= line_start && line_start < *end)
+                            .or_else(|| span_starts.last());
+                        if let Some(&(_, _, size, height)) = owner {
+                            let height = if strut { height.max(line_h) } else { height };
+                            let list = {
+                                let defaults = line.attrs_list().defaults()
+                                    .metrics(Metrics::new(size.max(1.0), height.max(1.0)));
+                                cosmic_text::AttrsList::new(&defaults)
+                            };
+                            line.set_attrs_list(list);
+                        }
+                    }
+                    line_start += len + 1;
                 }
             }
             if let Some(text) = template_text {

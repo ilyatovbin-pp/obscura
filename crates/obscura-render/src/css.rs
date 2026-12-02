@@ -4279,6 +4279,13 @@ impl Stylesheet {
                         local_sample,
                         props,
                     );
+                    // The rest of the animation list started at the same time; later entries win.
+                    for (extra_name, timing) in animation_style.animation_lists.extra_animations() {
+                        if let Some(extra) = self.keyframes.get(extra_name.as_str()) {
+                            style.animation_has_render_effect |= !extra.tracks.is_empty();
+                            sample_animation_properties(extra, style, &timing, local_sample, props);
+                        }
+                    }
                 } else {
                     animation_timeline.clear_animation(nid, animation_sample);
                 }
@@ -7140,6 +7147,13 @@ fn single_media_query_applies_for_viewport(
     // or `(forced-colors: active)` no longer pull in high-contrast styling.
     for feature in compact.split('(') {
         let feature = feature.split(')').next().unwrap_or(feature);
+        let name = feature.split_once(':').map_or(feature, |(name, _)| name);
+        // Chrome does not know IE/Edge-legacy or Gecko-only features, and an unknown feature
+        // never matches. Microsoft's sign-in page probes `(-ms-high-contrast: ...)` this way and
+        // switches to its dark high-contrast theme when the probe rule applies.
+        if name.starts_with("-ms-") || name.starts_with("-moz-") {
+            return false;
+        }
         let Some((name, value)) = feature.split_once(':') else { continue };
         let default = match name {
             "prefers-contrast" | "prefers-reduced-transparency" => "no-preference",
@@ -10621,6 +10635,14 @@ mod tests {
         assert!(desktop
             .iter()
             .any(|(selector, _)| selector == r".xl\:inline"));
+    }
+
+    #[test]
+    fn vendor_media_features_chrome_does_not_know_never_match() {
+        for query in ["(-ms-high-contrast: active)", "(-ms-high-contrast: white-on-black)", "screen and (-moz-touch-enabled)"] {
+            assert!(!media_query_applies_for_viewport(query, (1024.0, 768.0)), "{query}");
+        }
+        assert!(media_query_applies_for_viewport("(min-width: 768px)", (1024.0, 768.0)));
     }
 
     #[test]
