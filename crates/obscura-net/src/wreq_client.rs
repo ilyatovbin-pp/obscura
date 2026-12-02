@@ -219,6 +219,46 @@ pub struct StealthResponseHeaders {
     pub body: futures_util::future::BoxFuture<'static, Result<Vec<u8>, ObscuraNetError>>,
 }
 
+/// Header order of a Chrome top-level navigation request.
+#[cfg(feature = "stealth")]
+const CHROME_NAVIGATION_HEADER_ORDER: &[&str] = &[
+    "sec-ch-ua",
+    "sec-ch-ua-mobile",
+    "sec-ch-ua-platform",
+    "upgrade-insecure-requests",
+    "user-agent",
+    "accept",
+    "sec-fetch-site",
+    "sec-fetch-mode",
+    "sec-fetch-user",
+    "sec-fetch-dest",
+    "referer",
+    "accept-encoding",
+    "accept-language",
+    "cookie",
+    "priority",
+];
+
+/// The Chrome release whose TLS / HTTP2 / header profile the stealth client presents.
+/// `OBSCURA_TLS_CHROME_VERSION` selects one (to match the Chrome a deployment otherwise runs);
+/// unknown or unset values use Chrome 145.
+#[cfg(feature = "stealth")]
+fn chrome_profile() -> wreq_util::Profile {
+    use wreq_util::Profile::*;
+    let major = std::env::var("OBSCURA_TLS_CHROME_VERSION").ok().and_then(|v| v.trim().parse::<u32>().ok());
+    match major {
+        Some(116) => Chrome116, Some(117) => Chrome117, Some(118) => Chrome118, Some(119) => Chrome119,
+        Some(120) => Chrome120, Some(123) => Chrome123, Some(124) => Chrome124, Some(126) => Chrome126,
+        Some(127) => Chrome127, Some(128) => Chrome128, Some(129) => Chrome129, Some(130) => Chrome130,
+        Some(131) => Chrome131, Some(132) => Chrome132, Some(133) => Chrome133, Some(134) => Chrome134,
+        Some(135) => Chrome135, Some(136) => Chrome136, Some(137) => Chrome137, Some(138) => Chrome138,
+        Some(139) => Chrome139, Some(140) => Chrome140, Some(141) => Chrome141, Some(142) => Chrome142,
+        Some(143) => Chrome143, Some(144) => Chrome144, Some(146) => Chrome146, Some(147) => Chrome147,
+        Some(148) => Chrome148,
+        _ => Chrome145,
+    }
+}
+
 #[cfg(feature = "stealth")]
 impl StealthHttpClient {
     pub fn new(cookie_jar: Arc<CookieJar>) -> Self {
@@ -231,7 +271,7 @@ impl StealthHttpClient {
         allow_private_network: bool,
     ) -> Self {
         let emulation_opts = wreq_util::Emulation::builder()
-            .profile(wreq_util::Profile::Chrome145)
+            .profile(chrome_profile())
             .platform(wreq_util::Platform::Windows)
             .build();
 
@@ -431,7 +471,15 @@ impl StealthHttpClient {
             if request.mode == RequestMode::Navigate {
                 req = req
                     .header("upgrade-insecure-requests", "1")
-                    .header("sec-fetch-user", "?1");
+                    .header("sec-fetch-user", "?1")
+                    // Chrome 124+ sends RFC 9218 priority on navigations; older profiles omit it.
+                    .header("priority", "u=0, i");
+                // Chrome's own header order for a navigation; header order is a common bot signal.
+                let mut order = wreq::header::OrigHeaderMap::new();
+                for name in CHROME_NAVIGATION_HEADER_ORDER {
+                    order.insert(*name);
+                }
+                req = req.orig_headers(order);
             }
             let referer = request_referrer(referrer.as_ref(), &current_url);
             if let Some(referer) = &referer {

@@ -116,6 +116,9 @@ pub enum PseudoClass {
     /// same fallback real browsers use when history-based styling is
     /// suppressed for privacy. `:link`/unvisited styling wins by default.
     Visited,
+    /// `:defined`: any element but a custom element that has not been upgraded yet. Lazy
+    /// component loaders query `:not(:defined)` to find what to load (GitHub's catalyst).
+    Defined,
 }
 
 impl parser::NonTSPseudoClass for PseudoClass {
@@ -157,6 +160,7 @@ impl ToCss for PseudoClass {
             PseudoClass::Checked => dest.write_str(":checked"),
             PseudoClass::Link => dest.write_str(":link"),
             PseudoClass::Visited => dest.write_str(":visited"),
+            PseudoClass::Defined => dest.write_str(":defined"),
         }
     }
 }
@@ -236,6 +240,7 @@ impl<'i> parser::Parser<'i> for ObscuraSelectorParser {
             "checked" => Ok(PseudoClass::Checked),
             "link" | "any-link" => Ok(PseudoClass::Link),
             "visited" => Ok(PseudoClass::Visited),
+            "defined" => Ok(PseudoClass::Defined),
             _ => Err(cssparser::ParseError {
                 kind: cssparser::ParseErrorKind::Custom(
                     SelectorParseErrorKind::UnsupportedPseudoClassOrElement(name),
@@ -490,6 +495,7 @@ impl<'a> Element for DomElement<'a> {
         match pc {
             PseudoClass::Link => self.is_link(),
             PseudoClass::Visited => false,
+            PseudoClass::Defined => self.tree.is_defined_element(self.node_id),
             // :enabled/:disabled/:checked reflect real, static DOM state (the
             // disabled/checked attributes), not live user interaction, so
             // they resolve the same way against a static snapshot as they
@@ -1917,5 +1923,21 @@ mod tests {
 
         // Document matching parses the selector but has no shadow scope.
         assert!(!tree.matches_selector(item, "::slotted(.item)").unwrap());
+    }
+}
+
+#[cfg(test)]
+mod defined_pseudo_class_tests {
+    use crate::tree_sink::parse_html;
+
+    #[test]
+    fn defined_matches_everything_but_unupgraded_custom_elements() {
+        let tree = parse_html("<html><body><my-widget id=w></my-widget><font-face id=f></font-face><p id=p></p></body></html>");
+        let widget = tree.get_element_by_id("w").unwrap();
+        assert!(tree.matches_selector(widget, ":not(:defined)").unwrap());
+        assert!(tree.matches_selector(tree.get_element_by_id("p").unwrap(), ":defined").unwrap());
+        assert!(tree.matches_selector(tree.get_element_by_id("f").unwrap(), ":defined").unwrap());
+        tree.mark_custom_element_defined(widget);
+        assert!(tree.matches_selector(widget, ":defined").unwrap());
     }
 }

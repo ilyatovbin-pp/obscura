@@ -6124,3 +6124,93 @@ fn collapsed_table_borders_are_shared_between_cells() {
         ]
     );
 }
+
+/// Mangled quoted-printable attributes (`width=3D"600"`) use HTML's lenient number rules, as in
+/// browsers: the leading digits count.
+#[test]
+fn presentational_numbers_use_their_leading_digits() {
+    let tree = parse_html(
+        "<html><body style='margin:0'>\
+         <table id=t width='3D\"600\"' cellspacing='3D\"0\"' cellpadding='3D\"0\"'><tr><td id=c height='3D\"15\"'></td></tr></table>\
+         <table id=p width='50%garbage'><tr><td></td></tr></table></body></html>",
+    );
+    let layout = layout_dom(&tree, (800.0, 400.0));
+    let rect = |id: &str| layout.rects[&tree.get_element_by_id(id).unwrap()];
+    // width=3 is only a floor: 2 x 3px cellspacing + 2 x 3px cellpadding around an empty cell.
+    assert_eq!(rect("t").width, 12.0);
+    assert_eq!(rect("p").width, 400.0);
+    let spans = parse_html(
+        "<html><body style='margin:0'><table cellspacing=0 cellpadding=0>\
+         <tr><td style='width:50px'>a</td><td style='width:70px'>b</td></tr>\
+         <tr><td id=wide colspan='3D\"2\"'>c</td></tr></table></body></html>",
+    );
+    let span_layout = layout_dom(&spans, (800.0, 400.0));
+    assert_eq!(span_layout.rects[&spans.get_element_by_id("wide").unwrap()].width, 120.0);
+}
+
+/// A table cell's height is a minimum: taller content grows its row instead of overflowing.
+#[cfg(feature = "paint")]
+#[test]
+fn table_cell_height_is_a_minimum() {
+    let tree = parse_html(
+        "<html><body style='margin:0;font:16px serif'><table id=t cellspacing=0 cellpadding=0><tr><td id=c height=3>\
+         <div style='height:50px'>x</div></td></tr><tr><td id=d height=40>y</td></tr></table></body></html>",
+    );
+    let layout = layout_dom(&tree, (800.0, 400.0));
+    let r = |id: &str| layout.rects[&tree.get_element_by_id(id).unwrap()];
+    assert_eq!((r("c").height, r("d").y, r("d").height, r("t").height), (50.0, 50.0, 40.0, 90.0));
+}
+
+/// `align` on a table positions the table (center = auto margins), it does not align its text.
+#[test]
+fn table_align_centers_the_table_not_its_text() {
+    let tree = parse_html(
+        "<html><body style='margin:0;font:16px serif'>\
+         <table id=t align=center width=200 cellspacing=0 cellpadding=0><tr><td id=c>x</td></tr></table></body></html>",
+    );
+    let layout = layout_dom(&tree, (800.0, 400.0));
+    let r = |id: &str| layout.rects[&tree.get_element_by_id(id).unwrap()];
+    assert_eq!((r("t").x, r("t").width), (300.0, 200.0));
+    let text = parse_html(
+        "<html><body style='margin:0;font:16px serif'><table align=center width=200 cellspacing=0 cellpadding=0>\
+         <tr><td><span id=s>x</span></td></tr></table></body></html>",
+    );
+    let text_layout = layout_dom(&text, (800.0, 400.0));
+    assert_eq!(text_layout.rects[&text.get_element_by_id("s").unwrap()].x, 300.0, "text stays left in the cell");
+}
+
+/// A table's height is a minimum: content taller than it grows the table, a taller height stretches rows.
+#[cfg(feature = "paint")]
+#[test]
+fn table_height_is_a_minimum() {
+    let tree = parse_html(
+        "<html><body style='margin:0;font:16px serif'>\
+         <table id=short style='height:10px' cellspacing=0 cellpadding=0><tr><td>a</td></tr><tr><td>b</td></tr></table>\
+         <table id=tall style='height:100px' cellspacing=0 cellpadding=0><tr><td>a</td></tr></table>\
+         <div id=after>x</div></body></html>",
+    );
+    let layout = layout_dom(&tree, (800.0, 400.0));
+    let r = |id: &str| layout.rects[&tree.get_element_by_id(id).unwrap()];
+    assert_eq!(r("short").height, 36.0);
+    assert_eq!((r("tall").y, r("tall").height), (36.0, 100.0));
+    assert_eq!(r("after").y, 136.0);
+}
+
+/// A `display:table` page wrapper with `height:100%` stretches its row, so a `vertical-align:middle`
+/// cell centers its content (Microsoft's sign-in card), even with an absolutely positioned footer
+/// inside the table.
+#[cfg(feature = "paint")]
+#[test]
+fn css_table_with_percent_height_centers_its_middle_cell() {
+    let tree = parse_html(
+        "<!DOCTYPE html><html><head><style>html,body{height:100%;margin:0} .outer{display:table;position:absolute;height:100%;width:100%}\
+         .row{display:table-row} .middle{display:table-cell;vertical-align:middle} .card{width:440px;height:300px;margin:auto}\
+         .footer{position:absolute;bottom:0;right:0;width:100px;height:28px}</style></head>\
+         <body><div class=outer><div class=row><div class=middle><div id=c class=card>x</div></div></div>\
+         <div id=f class=footer>f</div></div></body></html>",
+    );
+    let layout = layout_dom(&tree, (1024.0, 2160.0));
+    let r = |id: &str| layout.rects[&tree.get_element_by_id(id).unwrap()];
+    assert_eq!((r("c").x, r("c").y), (292.0, 930.0));
+    assert_eq!((r("f").x, r("f").y), (924.0, 2132.0));
+}

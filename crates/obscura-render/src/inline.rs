@@ -3167,6 +3167,7 @@ fn push_text(
     if buf.is_empty() {
         return;
     }
+    let buf = separate_regional_indicators(buf);
     c.record_text(buf.len());
     if let Some((last_text, last_attrs)) = out.last_mut() {
         if last_attrs == attrs {
@@ -3175,6 +3176,28 @@ fn push_text(
         }
     }
     out.push((buf, attrs.clone()));
+}
+
+/// Invisible format characters between regional indicators (U+FEFF, U+200B, U+2060, U+180E) end a
+/// grapheme cluster, so browsers draw each indicator as its own letter: `🇦\u{FEFF}🇩` is "A D",
+/// not the Andorra flag (a known filter-evasion trick). The shaper skips default-ignorables when
+/// matching the flag ligature, so turn them into ZWNJ, which it does not skip: equally invisible,
+/// and the same UTF-8 length, so byte offsets into the text stay valid.
+fn separate_regional_indicators(text: String) -> String {
+    let is_ri = |c: char| ('\u{1F1E6}'..='\u{1F1FF}').contains(&c);
+    let is_separator = |c: char| matches!(c, '\u{FEFF}' | '\u{200B}' | '\u{2060}' | '\u{180E}');
+    if !text.chars().any(is_ri) {
+        return text;
+    }
+    let chars: Vec<char> = text.chars().collect();
+    chars
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| {
+            let touches_ri = (i > 0 && is_ri(chars[i - 1])) || chars.get(i + 1).is_some_and(|&n| is_ri(n));
+            if is_separator(c) && touches_ri { '\u{200C}' } else { c }
+        })
+        .collect()
 }
 
 fn normalize_text(
@@ -3936,7 +3959,11 @@ pub fn content_width(rect: &Rect, style: &LayoutStyle) -> f32 {
 /// text still renders invisibly.
 fn clip_text_fill(style: &LayoutStyle) -> Option<(f32, Vec<([u8; 4], Option<f32>)>)> {
     if !style.background_clip_text {
-        return None;
+        // Transparent text inside an ancestor that clips its background to text shows that background.
+        return style
+            .inherited_text_clip_fill
+            .clone()
+            .filter(|_| style.color.is_some_and(|color| color[3] == 0));
     }
     // Only when the text itself is transparent: an opaque color paints normally
     // and the clip is a no-op we would otherwise recolor incorrectly.
@@ -4713,6 +4740,15 @@ mod tests {
             fresh.paint_item(fresh_item, &mut expected_image, (0.0, 0.0));
             assert_eq!(actual_image.data(), expected_image.data());
         }
+    }
+
+    #[test]
+    fn regional_indicators_split_by_invisible_characters_stay_letters() {
+        let text = "\u{1F1E6}\u{FEFF}\u{1F1E9}\u{200B}\u{1F1F4}x\u{FEFF}y".to_owned();
+        let out = separate_regional_indicators(text.clone());
+        assert_eq!(out.len(), text.len());
+        assert_eq!(out, "\u{1F1E6}\u{200C}\u{1F1E9}\u{200C}\u{1F1F4}x\u{FEFF}y");
+        assert_eq!(separate_regional_indicators("a\u{FEFF}b".to_owned()), "a\u{FEFF}b");
     }
 
     #[test]

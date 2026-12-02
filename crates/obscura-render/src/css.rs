@@ -7129,15 +7129,26 @@ fn single_media_query_applies_for_viewport(
             }
         }
     }
-    // Reduced-motion / high-contrast / inverted: default (no preference).
+    // Reduced-motion follows the emulated preference.
     if (compact.contains("prefers-reduced-motion:reduce") && !media_type.reduced_motion())
         || (compact.contains("prefers-reduced-motion:no-preference") && media_type.reduced_motion())
-        || compact.contains("prefers-contrast:more")
-        || compact.contains("prefers-contrast:less")
-        || compact.contains("inverted-colors:inverted")
-        || compact.contains("forced-colors:active")
     {
         return false;
+    }
+    // Accessibility preferences are at their defaults, as in an unconfigured Chrome: only the
+    // default value matches, so `(prefers-contrast: high)` (an invalid value Chrome never matches)
+    // or `(forced-colors: active)` no longer pull in high-contrast styling.
+    for feature in compact.split('(') {
+        let feature = feature.split(')').next().unwrap_or(feature);
+        let Some((name, value)) = feature.split_once(':') else { continue };
+        let default = match name {
+            "prefers-contrast" | "prefers-reduced-transparency" => "no-preference",
+            "forced-colors" | "inverted-colors" => "none",
+            _ => continue,
+        };
+        if value != default {
+            return false;
+        }
     }
 
     // Width constraints, both `min-width:`/`max-width:` and the modern range
@@ -10538,6 +10549,11 @@ mod tests {
                     assert!(!applies("(prefers-color-scheme:no-preference)"));
                     assert!(!applies("(prefers-color-scheme:invalid)"));
                     assert!(applies("(prefers-color-scheme)"));
+                    assert!(!applies("(prefers-contrast:high)"));
+                    assert!(!applies("(prefers-contrast:more)"));
+                    assert!(applies("(prefers-contrast:no-preference)"));
+                    assert!(!applies("(forced-colors:active)"));
+                    assert!(applies("(forced-colors:none)"));
                     assert_eq!(applies("not all and (prefers-color-scheme:dark)"), !dark);
                     assert_eq!(applies("(prefers-color-scheme:dark) and (prefers-reduced-motion:reduce)"), dark && reduce);
                     assert!(applies("(prefers-color-scheme:light), (prefers-color-scheme:dark)"));

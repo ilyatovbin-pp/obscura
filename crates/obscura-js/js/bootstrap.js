@@ -31,7 +31,7 @@ const __obscuraCore = globalThis.Deno.core;
     '__obscura_frameObjects', '__obscura_frameElements', '__obscura_deliverMessage',
     '__obscura_liveFrameIds', '__obscura_forgetFrame',
     '__obscuraHistory',
-    '__obscura_registerLinkedStylesheet', '__obscura_activateLabel',
+    '__obscura_registerLinkedStylesheet', '__obscura_activateLabel', '__obscura_loadFrameStylesheets',
     '__obscura_isDisabled', '__obscura_labeledControl', '__obscura_interactiveHost',
     '__obscura_inputChecked', '__obscura_setInputChecked',
     '__obscura_inputIndeterminate', '__obscura_setInputIndeterminate',
@@ -710,6 +710,17 @@ async function _loadLinkedStylesheet(c) {
     try { _fireResourceEvent(c, 'error'); } catch(e) {}
   }
 }
+
+// Child frame documents are parsed and run inside this runtime, but only the top-level page's
+// parser-inserted <link rel=stylesheet> sheets were fetched (by the host, before its scripts).
+// Load a frame's own linked sheets the same way dynamically inserted links load, so an iframe
+// (a cookie banner, an embedded sign-in form) is styled like it is in Chrome.
+function _loadFrameStylesheets() {
+  if (!(globalThis.__obscura_frameId > 0) || !globalThis.document) return Promise.resolve();
+  const links = Array.from(document.querySelectorAll('link[rel~="stylesheet" i][href]'));
+  return Promise.all(links.map(link => _loadLinkedStylesheet(link)));
+}
+globalThis.__obscura_loadFrameStylesheets = _loadFrameStylesheets;
 
 function _fpRand(salt) {
   let h = (_fpSeed ^ (salt || 0)) | 0;
@@ -1618,6 +1629,14 @@ class MessagePort {
       throw error;
     }
     const state = _messagePortStateFor(this);
+    if (state.remote) {
+      // The other end was transferred to another frame: deliver through the host.
+      if (state.closed) return;
+      const envelope = JSON.parse(_serializeFrameMessage(cloned));
+      envelope.p = state.remote.id;
+      __obscuraCore.ops.op_post_frame_message(state.remote.frameId >>> 0, '', JSON.stringify(envelope));
+      return;
+    }
     const target = state.entangled;
     const targetState = target && _messagePortState.get(target);
     if (state.closed || !targetState || targetState.closed) return;
@@ -1686,6 +1705,55 @@ class MessageChannel {
 }
 globalThis.MessageChannel = MessageChannel;
 globalThis.MessagePort = MessagePort;
+
+// MessagePorts transferred between frames (Google sign-in, payment and chat widgets hand an iframe
+// one end of a MessageChannel and talk over it). A transferred port's local partner and the new
+// port in the receiving frame both point at the other frame and share an id; their messages travel
+// through the host like window.postMessage.
+const _remotePorts = new Map();
+let _remotePortCounter = 0;
+function _transferList(targetOrigin, transfer) {
+  if (targetOrigin && typeof targetOrigin === 'object' && !Array.isArray(targetOrigin)) return targetOrigin.transfer || [];
+  return Array.isArray(transfer) ? transfer : [];
+}
+function _exportPorts(transfer, targetFrameId) {
+  const ids = [];
+  for (const port of transfer) {
+    const state = port instanceof MessagePort ? _messagePortState.get(port) : null;
+    if (!state || state.closed) continue;
+    const id = 'p' + _realmFrameId + '-' + (++_remotePortCounter) + '-' + Math.random().toString(36).slice(2, 10);
+    const partner = state.entangled;
+    const partnerState = partner && _messagePortState.get(partner);
+    if (partnerState) {
+      partnerState.entangled = null;
+      partnerState.remote = { id, frameId: targetFrameId >>> 0 };
+      _remotePorts.set(id, partner);
+    } else if (state.remote) {
+      // Re-transferring a port that already talks to another frame keeps its route.
+      _remotePorts.delete(state.remote.id);
+    }
+    state.entangled = null;
+    state.closed = true;
+    ids.push(state.remote && !partnerState ? state.remote.id : id);
+  }
+  return ids;
+}
+function _importPorts(ids, sourceFrameId) {
+  if (!Array.isArray(ids)) return [];
+  return ids.map(id => {
+    const port = new MessagePort(_messagePortConstructionKey);
+    _messagePortState.get(port).remote = { id: String(id), frameId: sourceFrameId >>> 0 };
+    _remotePorts.set(String(id), port);
+    return port;
+  });
+}
+function _deliverPortMessage(id, data) {
+  const port = _remotePorts.get(id);
+  const state = port && _messagePortState.get(port);
+  if (!state || state.closed) return;
+  state.messageQueue.push({ data, generation: _browserPostedTaskGeneration() });
+  _messagePortScheduleDelivery(port);
+}
 
 const _cssCamelToKebab = (s) => s.replace(/[A-Z]/g, (m) => "-" + m.toLowerCase());
 const _cssKebabToCamel = (s) => s.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
@@ -1975,6 +2043,7 @@ function _eventTargetAdd(target, type, callback, options) {
   const isFunction = typeof callback === "function";
   if (!isFunction && typeof callback.handleEvent !== "function") return;
   type = String(type);
+  if (/^(webkit)?(animation|transition)(start|end|iteration|run|cancel)$/i.test(type)) _armCssEventEmulation();
   const capture = _eventCapture(options);
   const signal = options && typeof options === "object" ? options.signal : null;
   if (signal && signal.aborted) return;
@@ -5362,7 +5431,29 @@ class Element extends Node {
     const el = this;
     const pageOrigin = _realmOrigin();
     const method = submission?.method || 'GET';
-    const headers = method === 'POST' ? '{"Content-Type":"application/x-www-form-urlencoded"}' : '{}';
+    // Chrome's iframe navigation request: destination iframe, the embedding document as referrer
+    // under strict-origin-when-cross-origin (or the frame's referrerpolicy), no user activation.
+    const frameHeaders = { 'sec-fetch-dest': 'iframe', 'sec-fetch-mode': 'navigate', 'upgrade-insecure-requests': '1' };
+    try {
+      const from = new URL(_domParse("document_url") || "about:blank");
+      const to = new URL(fullUrl);
+      const sameOrigin = from.origin === to.origin;
+      const site = (u) => u.protocol + '//' + u.hostname.split('.').slice(-2).join('.');
+      frameHeaders['sec-fetch-site'] = sameOrigin ? 'same-origin' : (site(from) === site(to) ? 'same-site' : 'cross-site');
+      const policy = (this.getAttribute('referrerpolicy') || '').toLowerCase();
+      let referer = '';
+      if (from.origin !== 'null' && policy !== 'no-referrer') {
+        const full = from.href.split('#')[0];
+        if (policy === 'unsafe-url') referer = full;
+        else if (policy === 'origin') referer = from.origin + '/';
+        else if (policy === 'same-origin') referer = sameOrigin ? full : '';
+        else if (from.protocol === 'https:' && to.protocol === 'http:') referer = '';
+        else referer = sameOrigin ? full : from.origin + '/';
+      }
+      if (referer) frameHeaders['referer'] = referer;
+    } catch (_) {}
+    if (method === 'POST') frameHeaders['Content-Type'] = 'application/x-www-form-urlencoded';
+    const headers = JSON.stringify(frameHeaders);
     const body = submission?.body ? new TextEncoder().encode(submission.body) : new Uint8Array(0);
     __obscuraCore.ops.op_fetch_url(
       fullUrl, method, headers, body, pageOrigin,
@@ -8113,6 +8204,17 @@ function __locationSetPart(part, value) {
   __locationNavigate(u.href, false);
 }
 globalThis.location = {
+  // DOMStringList of the embedding documents' origins (empty at the top level), as in Chrome.
+  get ancestorOrigins() {
+    const origins = _domParse("ancestor_origins") || [];
+    const list = Object.create(typeof DOMStringList === 'function' ? DOMStringList.prototype : Object.prototype);
+    origins.forEach((origin, i) => { list[i] = origin; });
+    Object.defineProperty(list, 'length', { value: origins.length });
+    list.item = (i) => origins[i] ?? null;
+    list.contains = (origin) => origins.includes(String(origin));
+    list[Symbol.iterator] = function* () { yield* origins; };
+    return list;
+  },
   get href() { return __currentUrl(); },
   set href(url) { __locationNavigate(url, false); },
   get origin() { try { return new URL(this.href).origin; } catch { return ""; } },
@@ -8655,6 +8757,59 @@ globalThis.navigator = {
     return Promise.reject(new DOMException('Not allowed', 'NotAllowedError'));
   });
   _navProto.canShare = _markNative(function canShare() { return false; });
+
+  // Credential Management + WebAuthn surface, shaped like headless Chrome on Linux: there is no
+  // platform authenticator and no user to answer a prompt. Sites gate passkey and social sign-in
+  // UI on these APIs existing (GitHub's /login loads its "Continue with Google/Apple/passkey"
+  // fragment only when WebAuthn is present), and their absence is a well-known automation tell.
+  class Credential {
+    constructor() { throw new TypeError("Illegal constructor"); }
+    get id() { return this._id; }
+    get type() { return this._type; }
+  }
+  class PublicKeyCredential extends Credential {
+    get rawId() { return this._rawId; }
+    get response() { return this._response; }
+    get authenticatorAttachment() { return null; }
+    getClientExtensionResults() { return {}; }
+    static isUserVerifyingPlatformAuthenticatorAvailable() { return Promise.resolve(false); }
+    static isConditionalMediationAvailable() { return Promise.resolve(true); }
+  }
+  class PasswordCredential extends Credential {}
+  class FederatedCredential extends Credential {}
+  class CredentialsContainer {
+    get(options = {}) {
+      const signal = options && options.signal;
+      if (signal && signal.aborted) return Promise.reject(signal.reason ?? new DOMException('signal is aborted without reason', 'AbortError'));
+      // Only a password/federated-only request settles without a user gesture (with nothing to return).
+      if (!options.publicKey && !options.identity && !options.otp) return Promise.resolve(null);
+      return new Promise((_, reject) => {
+        if (signal) signal.addEventListener('abort', () => reject(signal.reason ?? new DOMException('signal is aborted without reason', 'AbortError')), { once: true });
+      });
+    }
+    create(options = {}) {
+      const signal = options && options.signal;
+      if (signal && signal.aborted) return Promise.reject(signal.reason ?? new DOMException('signal is aborted without reason', 'AbortError'));
+      return Promise.reject(new DOMException('The operation either timed out or was not allowed. See: https://www.w3.org/TR/webauthn-2/#sctn-privacy-considerations-client.', 'NotAllowedError'));
+    }
+    store(credential) { return Promise.resolve(credential); }
+    preventSilentAccess() { return Promise.resolve(); }
+  }
+  for (const klass of [Credential, PublicKeyCredential, PasswordCredential, FederatedCredential, CredentialsContainer]) {
+    _markNative(klass);
+    for (const key of Object.getOwnPropertyNames(klass.prototype)) {
+      const descriptor = Object.getOwnPropertyDescriptor(klass.prototype, key);
+      if (key !== 'constructor' && typeof descriptor.value === 'function') _markNative(descriptor.value);
+      if (descriptor.get) _markNative(descriptor.get);
+    }
+    for (const key of Object.getOwnPropertyNames(klass)) {
+      if (typeof klass[key] === 'function') _markNative(klass[key]);
+    }
+    Object.defineProperty(klass.prototype, Symbol.toStringTag, { value: klass.name, configurable: true });
+    Object.defineProperty(globalThis, klass.name, { value: klass, writable: true, configurable: true, enumerable: false });
+  }
+  const _credentials = Object.create(CredentialsContainer.prototype);
+  defGetter('credentials', function() { return _credentials; });
 
   Object.setPrototypeOf(globalThis.navigator, _navProto);
 })();
@@ -11523,6 +11678,7 @@ class CustomElementRegistry {
       if (constructed !== el) {
         throw new TypeError("Custom element constructor did not produce the element being upgraded");
       }
+      if (el._nid != null) _dom('mark_custom_element_defined', String(el._nid), '');
       const observed = this._observedAttributes.get(el.localName);
       if (observed) {
         for (const attr of Array.from(el.attributes)) {
@@ -12277,8 +12433,119 @@ globalThis.PointerEvent = class extends MouseEvent {
     this.isPrimary=!!o.isPrimary;
   }
 };
-globalThis.AnimationEvent = class extends Event {};
-globalThis.TransitionEvent = class extends Event {};
+globalThis.AnimationEvent = class AnimationEvent extends Event {
+  constructor(type, init = {}) {
+    super(type, init);
+    this._animationName = String(init.animationName ?? '');
+    this._elapsedTime = Number(init.elapsedTime ?? 0);
+    this._pseudoElement = String(init.pseudoElement ?? '');
+  }
+  get animationName() { return this._animationName; }
+  get elapsedTime() { return this._elapsedTime; }
+  get pseudoElement() { return this._pseudoElement; }
+};
+globalThis.TransitionEvent = class TransitionEvent extends Event {
+  constructor(type, init = {}) {
+    super(type, init);
+    this._propertyName = String(init.propertyName ?? '');
+    this._elapsedTime = Number(init.elapsedTime ?? 0);
+    this._pseudoElement = String(init.pseudoElement ?? '');
+  }
+  get propertyName() { return this._propertyName; }
+  get elapsedTime() { return this._elapsedTime; }
+  get pseudoElement() { return this._pseudoElement; }
+};
+
+// CSS animation and transition events. The renderer samples CSS animations for paint but nothing
+// fired their events, so pages that advance on `animationend` / `transitionend` (Microsoft's
+// sign-in pagination, cookie banners, modal flows) stalled forever. Chrome fires them on its own
+// clock; emulate that from the computed timing. Armed only once a page listens for one of these
+// events, so other pages pay nothing.
+var _cssEventEmulationArmed = false;
+function _armCssEventEmulation() {
+  if (_cssEventEmulationArmed) return;
+  const doc = globalThis.document;
+  if (!doc || typeof globalThis.MutationObserver !== 'function' || typeof globalThis.getComputedStyle !== 'function') return;
+  _cssEventEmulationArmed = true;
+  const times = (value) => String(value || '').split(',').map((item) => {
+    const text = item.trim(); const number = parseFloat(text);
+    return Number.isFinite(number) ? (text.endsWith('ms') ? number : number * 1000) : 0;
+  });
+  const running = new WeakMap();
+  const transitionGeneration = new WeakMap();
+  const fire = (el, type, Ctor, init) => {
+    if (!el.isConnected) return;
+    el.dispatchEvent(new Ctor(type, Object.assign({ bubbles: true, cancelable: false }, init)));
+  };
+  const checkAnimation = (el, cs) => {
+    const name = String(cs.animationName || 'none').split(',')[0].trim();
+    if (!name || name === 'none') { running.delete(el); return; }
+    if (running.get(el) === name) return;
+    running.set(el, name);
+    const duration = times(cs.animationDuration)[0] || 0;
+    const delay = times(cs.animationDelay)[0] || 0;
+    const rawCount = String(cs.animationIterationCount || '1').split(',')[0].trim();
+    const count = rawCount === 'infinite' ? Infinity : (parseFloat(rawCount) || 1);
+    setTimeout(() => {
+      if (running.get(el) !== name) return;
+      fire(el, 'animationstart', AnimationEvent, { animationName: name, elapsedTime: 0 });
+      if (!Number.isFinite(count)) return;
+      setTimeout(() => {
+        if (running.get(el) !== name) return;
+        fire(el, 'animationend', AnimationEvent, { animationName: name, elapsedTime: duration * count / 1000 });
+      }, duration * count);
+    }, Math.max(0, delay));
+  };
+  const checkTransition = (el, cs) => {
+    const durations = times(cs.transitionDuration);
+    if (!durations.some((d) => d > 0)) return;
+    const delays = times(cs.transitionDelay);
+    const properties = String(cs.transitionProperty || 'all').split(',').map((p) => p.trim());
+    const generation = (transitionGeneration.get(el) || 0) + 1;
+    transitionGeneration.set(el, generation);
+    properties.forEach((property, i) => {
+      const duration = durations[i % durations.length] || 0;
+      if (duration <= 0 || property === 'none') return;
+      const delay = delays[i % delays.length] || 0;
+      const propertyName = property === 'all' ? 'opacity' : property;
+      fire(el, 'transitionrun', TransitionEvent, { propertyName, elapsedTime: 0 });
+      setTimeout(() => {
+        if (transitionGeneration.get(el) !== generation) return;
+        fire(el, 'transitionstart', TransitionEvent, { propertyName, elapsedTime: 0 });
+        setTimeout(() => {
+          if (transitionGeneration.get(el) !== generation) return;
+          fire(el, 'transitionend', TransitionEvent, { propertyName, elapsedTime: duration / 1000 });
+        }, duration);
+      }, Math.max(0, delay));
+    });
+  };
+  const scan = (root, budget) => {
+    const stack = [root];
+    while (stack.length && budget.left-- > 0) {
+      const el = stack.pop();
+      if (!el || el.nodeType !== 1) continue;
+      checkAnimation(el, getComputedStyle(el));
+      for (let child = el.lastElementChild; child; child = child.previousElementSibling) stack.push(child);
+    }
+  };
+  // Observe right away (a page often adds the listener and flips the class in the same task);
+  // only the initial scan of already-present animations waits for the document to parse.
+  new MutationObserver((records) => {
+      const budget = { left: 2000 };
+      for (const record of records) {
+        if (record.type === 'childList') {
+          for (const node of record.addedNodes) scan(node, budget);
+        } else if (record.target && record.target.nodeType === 1) {
+          const cs = getComputedStyle(record.target);
+          checkTransition(record.target, cs);
+          scan(record.target, budget);
+        }
+      }
+  }).observe(doc, { subtree: true, childList: true, attributes: true, attributeFilter: ['class', 'style'] });
+  const start = () => { if (doc.documentElement) scan(doc.documentElement, { left: 5000 }); };
+  if (doc.readyState === 'loading') doc.addEventListener('DOMContentLoaded', start, { once: true });
+  else setTimeout(start, 0);
+}
 globalThis.UIEvent = class extends Event {
   constructor(t,o={}) { super(t,o);this.view=o.view||null;this.detail=o.detail||0; }
   // Legacy DOM Level 2 initializer. Positional signature per UI Events spec.
@@ -15385,6 +15652,18 @@ globalThis.DOMImplementation = DOMImplementation;
 globalThis.Node = Node;
 globalThis.Element = Element;
 globalThis.Document = Document;
+// Storage Access API (Chrome 119+ exposes it everywhere): a top-level document has its storage; a
+// cross-site frame does not, and requesting it needs a user gesture this browser never gives.
+if (typeof Document.prototype.hasStorageAccess !== 'function') {
+  Document.prototype.hasStorageAccess = _markNative(function hasStorageAccess() {
+    let topLevel = true;
+    try { topLevel = globalThis.top === globalThis || globalThis.top.location.origin === globalThis.location.origin; } catch (_) { topLevel = false; }
+    return Promise.resolve(topLevel);
+  });
+  Document.prototype.requestStorageAccess = _markNative(function requestStorageAccess() {
+    return Promise.reject(new DOMException('requestStorageAccess: Must be handling a user gesture to use.', 'NotAllowedError'));
+  });
+}
 // CSSStyleDeclaration is the type of element.style and getComputedStyle(); it is
 // pre-declared non-enumerable in _preHideInternals, but unlike the other WebIDL
 // interfaces it had no value assignment, leaving `window.CSSStyleDeclaration`
@@ -16630,15 +16909,22 @@ function _serializeFrameMessage(data) {
   return json;
 }
 
-function _sendContextMessage(contextId, data, targetOrigin) {
+function _sendContextMessage(contextId, data, targetOrigin, transfer) {
   const frameId = __obscuraCore.ops.op_frame_relation(contextId, 5, 0, '');
-  if (frameId >= 0) return _sendRealmMessage(frameId, data, targetOrigin);
+  if (frameId >= 0) return _sendRealmMessage(frameId, data, targetOrigin, transfer);
   _serializeFrameMessage(data);
   if (targetOrigin !== undefined && targetOrigin !== null) String(targetOrigin);
 }
 
-function _sendRealmMessage(targetFrameId, data, targetOrigin) {
-  const json = _serializeFrameMessage(data);
+function _sendRealmMessage(targetFrameId, data, targetOrigin, transfer) {
+  let json = _serializeFrameMessage(data);
+  const ports = _transferList(targetOrigin, transfer);
+  if (targetOrigin && typeof targetOrigin === 'object') targetOrigin = targetOrigin.targetOrigin;
+  if (ports.length && (targetFrameId >>> 0) !== (_realmFrameId >>> 0)) {
+    const envelope = JSON.parse(json);
+    envelope.ports = _exportPorts(ports, targetFrameId);
+    json = JSON.stringify(envelope);
+  }
   // An unspecified targetOrigin stays permissive (empty string); the receiver
   // enforces a specified one against its own origin in __obscura_deliverMessage.
   const to = (targetOrigin === undefined || targetOrigin === null) ? '' : String(targetOrigin);
@@ -16766,8 +17052,8 @@ function _frameWindowFor(frameId) {
 
   const parentId = Reflect.get(real, '__obscura_parentFrameId') || 0;
   const contextId = __obscuraCore.ops.op_frame_context(frameId);
-  const post = _markNative(function (data, targetOrigin, _transfer) {
-    _sendContextMessage(contextId, data, targetOrigin);
+  const post = _markNative(function (data, targetOrigin, transfer) {
+    _sendContextMessage(contextId, data, targetOrigin, transfer);
   });
   const win = new Proxy(real, {
     get(target, prop) {
@@ -16795,12 +17081,16 @@ function _frameWindowFor(frameId) {
 
 // The host calls this inside the target realm.
 globalThis.__obscura_deliverMessage = function(dataJson, origin, sourceFrameId, targetOrigin, sourceContextId = -1) {
+  let envelope = null;
+  try { envelope = JSON.parse(dataJson); } catch (_) {}
+  // A message on a transferred MessagePort goes to that port, not to the window.
+  if (envelope && typeof envelope.p === 'string') { _deliverPortMessage(envelope.p, envelope.v); return; }
   // Enforce postMessage's targetOrigin against THIS (the receiving) realm's
   // origin, the same check a real browser does at delivery time. A mismatch
   // drops the message silently.
   if (!_targetOriginAllows(targetOrigin, _realmOrigin(), origin)) return;
-  let data = null;
-  try { data = JSON.parse(dataJson).v; } catch (_) {}
+  const data = envelope ? envelope.v : null;
+  const ports = _importPorts(envelope && envelope.ports, sourceFrameId);
   // Who to reply to: the frame above, or one of the frames below.
   const source = sourceContextId >= 0 ? _windowForContext(sourceContextId)
     : (globalThis.__obscura_frameId !== 0
@@ -16813,7 +17103,7 @@ globalThis.__obscura_deliverMessage = function(dataJson, origin, sourceFrameId, 
     // drop anything untrusted, so an untrusted event is not merely suspicious,
     // it is silently discarded and the widget waits forever.
     _eventTargetDispatch(globalThis, globalThis.__obscura_markTrusted(
-      new MessageEvent('message', { data, origin, source })));
+      new MessageEvent('message', { data, origin, source, ports })));
   } catch (error) {
     console.error('message listener failed:', error && error.message || error);
   }
@@ -16839,8 +17129,8 @@ function _windowForContext(contextId) {
 // across origins anyway. Widgets use postMessage regardless, which is what it
 // is for.
 class _RemoteWindow {
-  postMessage(data, targetOrigin, _transfer) {
-    _sendContextMessage(_remoteContextId(this), data, targetOrigin);
+  postMessage(data, targetOrigin, transfer) {
+    _sendContextMessage(_remoteContextId(this), data, targetOrigin, transfer);
   }
   get self() { return this.closed ? null : this; }
   get window() { return this.closed ? null : this; }
@@ -17027,7 +17317,7 @@ class _IframeWindow {
     // the document inside its iframe. A frame that has not loaded yet has no
     // browsing context to receive anything.
     if (!this._frameId) return;
-    _sendRealmMessage(this._frameId, data, targetOrigin);
+    _sendRealmMessage(this._frameId, data, targetOrigin, _transfer);
   }
 
   setTimeout(fn, ms) { return globalThis.setTimeout(fn, ms); }

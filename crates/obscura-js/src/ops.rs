@@ -523,6 +523,8 @@ pub struct ObscuraState {
     /// browser/API navigations leave this empty; document-initiated
     /// navigations set it to the source document URL.
     pub referrer: String,
+    /// `location.ancestorOrigins` of a frame document: its parent's origin first, the top last.
+    pub ancestor_origins: Vec<String>,
     pub navigation_timing: NavigationTiming,
     pub blocked_urls: Vec<String>,
     pub cookie_jar: Option<Arc<CookieJar>>,
@@ -855,6 +857,7 @@ impl ObscuraState {
             title: String::new(),
             media_preferences: Rc::new(Cell::new((false, false))),
             referrer: String::new(),
+            ancestor_origins: Vec::new(),
             navigation_timing: NavigationTiming::default(),
             blocked_urls: Vec::new(),
             cookie_jar: None,
@@ -3156,6 +3159,7 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
                 .unwrap_or("\"\"".into())
         }
         "document_referrer" => serde_json::to_string(&gs.referrer).unwrap_or("\"\"".into()),
+        "ancestor_origins" => serde_json::to_string(&gs.ancestor_origins).unwrap_or("[]".into()),
         "document_encoding" => serde_json::to_string(&gs.encoding).unwrap_or("\"UTF-8\"".into()),
         "document_content_type" => {
             serde_json::to_string(&gs.content_type).unwrap_or("\"text/html\"".into())
@@ -3260,6 +3264,10 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
                 .map(|ids| ids.iter().map(|id| id.index() as i32).collect())
                 .unwrap_or_default();
             serde_json::to_string(&ids).unwrap_or("[]".into())
+        }
+        "mark_custom_element_defined" => {
+            dom.mark_custom_element_defined(NodeId::new(arg1.parse::<u32>().unwrap_or(0)));
+            "true".to_string()
         }
         "matches_selector" => {
             let nid = NodeId::new(arg1.parse::<u32>().unwrap_or(0));

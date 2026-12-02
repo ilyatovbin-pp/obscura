@@ -1997,32 +1997,117 @@ impl ObscuraJsRuntime {
     ) -> Option<Vec<u8>> {
         #[cfg(all(feature = "native-webgl", target_os = "linux"))]
         native_canvas::flush_for_capture(&self.state);
-        let mut state = self.state.borrow_mut();
-        let effective_base = document_base_url(&state);
-        if viewport != state.viewport || base_url != effective_base.as_deref() {
+        let png = {
+            let mut state = self.state.borrow_mut();
+            let effective_base = document_base_url(&state);
+            if viewport != state.viewport || base_url != effective_base.as_deref() {
+                return None;
+            }
+            with_sync_render_loading_disabled(&mut state, |state| {
+                ensure_resolved_scroll(state)?;
+                let ObscuraState {
+                    dom,
+                    prepared_render,
+                    render_resources,
+                    resolved_scroll,
+                    canvas_surfaces,
+                    ..
+                } = state;
+                let (_, scroll) = resolved_scroll.as_ref()?;
+                let canvas_surfaces = RuntimeCanvasSurfaceSource(canvas_surfaces);
+                obscura_render::screenshot_prepared_with_scroll_and_surface_color_and_canvas_surfaces(
+                    dom.as_ref()?,
+                    prepared_render.as_mut()?,
+                    render_resources,
+                    scroll,
+                    surface_color,
+                    &canvas_surfaces,
+                )
+            })?
+        };
+        Some(self.composite_child_frames(&png).unwrap_or(png))
+    }
+
+    /// Paint each in-viewport `<iframe>`/`<frame>` document into the page capture at its content
+    /// box, as a browser composites them. The page render only knows its own DOM, so frames
+    /// (cookie banners, embedded sign-in forms, a phishing page's real content) were empty boxes.
+    #[cfg(feature = "render")]
+    fn composite_child_frames(&self, png: &[u8]) -> Option<Vec<u8>> {
+        let realms = self.realm_states();
+        let frames: Vec<(u32, obscura_render::Rect)> = {
+            let state = self.state.borrow();
+            let dom = state.dom.as_ref()?;
+            let layout = state.prepared_render.as_ref()?.layout();
+            let scroll = state.resolved_scroll.as_ref().map_or((0.0, 0.0), |(_, s)| s.root_offset());
+            let realms = realms.borrow();
+            let mut laid_out: Vec<_> = layout.rects.keys().copied().collect();
+            laid_out.sort_by_key(|nid| nid.index());
+            laid_out
+                .into_iter()
+                .filter(|&nid| dom.borrow_node(nid).is_some_and(|node| {
+                    node.as_element().is_some_and(|e| matches!(e.local.as_ref(), "iframe" | "frame"))
+                }))
+                .filter_map(|nid| {
+                    let frame_id = realms.child_frame_for_node(&self.state, nid)?;
+                    let rect = layout.rects.get(&nid)?;
+                    let style = layout.styles.get(&nid)?;
+                    if style.display == obscura_render::Display::None || style.visibility_hidden == Some(true)
+                        || style.opacity.is_some_and(|o| o <= 0.0)
+                    {
+                        return None;
+                    }
+                    let x = rect.x + style.border.left + style.padding.left - scroll.0;
+                    let y = rect.y + style.border.top + style.padding.top - scroll.1;
+                    let width = rect.width - style.border.left - style.border.right - style.padding.left - style.padding.right;
+                    let height = rect.height - style.border.top - style.border.bottom - style.padding.top - style.padding.bottom;
+                    (width >= 1.0 && height >= 1.0).then_some((frame_id, obscura_render::Rect { x, y, width, height }))
+                })
+                .collect()
+        };
+        if frames.is_empty() {
             return None;
         }
-        with_sync_render_loading_disabled(&mut state, |state| {
-            ensure_resolved_scroll(state)?;
-            let ObscuraState {
+        let mut page = obscura_render::tiny_skia::Pixmap::decode_png(png).ok()?;
+        let (page_w, page_h) = (page.width() as f32, page.height() as f32);
+        let mut painted = false;
+        for (frame_id, rect) in frames {
+            if rect.x >= page_w || rect.y >= page_h || rect.x + rect.width <= 0.0 || rect.y + rect.height <= 0.0 {
+                continue;
+            }
+            let Some(frame_state) = realms.borrow().by_frame_id(frame_id) else { continue };
+            let mut frame = frame_state.borrow_mut();
+            let base = document_base_url(&frame);
+            let ObscuraState { dom, render_resources, .. } = &mut *frame;
+            let Some(dom) = dom.as_ref() else { continue };
+            let Some(child) = obscura_render::paint_dom_scrolled_at_animation_time_with_surface_color_and_resources(
                 dom,
-                prepared_render,
+                (rect.width.round(), rect.height.round()),
+                base.as_deref(),
+                (0.0, 0.0),
+                obscura_render::AnimationSampleTime { milliseconds: 0.0 },
+                [0, 0, 0, 0],
                 render_resources,
-                resolved_scroll,
-                canvas_surfaces,
-                ..
-            } = state;
-            let (_, scroll) = resolved_scroll.as_ref()?;
-            let canvas_surfaces = RuntimeCanvasSurfaceSource(canvas_surfaces);
-            obscura_render::screenshot_prepared_with_scroll_and_surface_color_and_canvas_surfaces(
-                dom.as_ref()?,
-                prepared_render.as_mut()?,
-                render_resources,
-                scroll,
-                surface_color,
-                &canvas_surfaces,
-            )
-        })
+            ) else { continue };
+            let clip = obscura_render::tiny_skia::Rect::from_xywh(rect.x.max(0.0), rect.y.max(0.0), rect.width, rect.height)
+                .and_then(|r| {
+                    let mut mask = obscura_render::tiny_skia::Mask::new(page.width(), page.height())?;
+                    mask.fill_path(&obscura_render::tiny_skia::PathBuilder::from_rect(r), obscura_render::tiny_skia::FillRule::Winding, false, obscura_render::tiny_skia::Transform::identity());
+                    Some(mask)
+                });
+            page.draw_pixmap(
+                rect.x.round() as i32,
+                rect.y.round() as i32,
+                child.as_ref(),
+                &obscura_render::tiny_skia::PixmapPaint::default(),
+                obscura_render::tiny_skia::Transform::identity(),
+                clip.as_ref(),
+            );
+            painted = true;
+        }
+        if !painted {
+            return None;
+        }
+        page.encode_png().ok()
     }
 
     /// Capture a document-space rectangle without changing the live viewport,
@@ -4991,6 +5076,41 @@ impl Default for ObscuraJsRuntime {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn chrome_api_surface_has_credentials_storage_access_and_defined() {
+        let mut rt = setup_runtime("<html><body><lazy-widget></lazy-widget></body></html>");
+        let result = rt.evaluate(r#"(function() {
+            const before = document.querySelectorAll(':not(:defined)').length;
+            customElements.define('lazy-widget', class extends HTMLElement {});
+            return [typeof PublicKeyCredential, String(navigator.credentials),
+                typeof navigator.credentials.get, typeof document.hasStorageAccess,
+                before, document.querySelectorAll(':not(:defined)').length,
+                document.querySelector('lazy-widget').matches(':defined')];
+        })()"#).unwrap();
+        assert_eq!(result, serde_json::json!([
+            "function", "[object CredentialsContainer]", "function", "function", 1, 0, true
+        ]));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn css_animation_and_transition_events_fire_on_their_timing() {
+        let mut rt = setup_runtime(r#"<html><head><style>
+            @keyframes fade { from { opacity: 0 } to { opacity: 1 } }
+            .a { animation: fade 40ms } .t { transition: opacity 30ms; opacity: 0 }
+        </style></head><body><div id=x class=a></div><div id=y></div></body></html>"#);
+        rt.evaluate(r#"(function() {
+            globalThis.seen = [];
+            const x = document.getElementById('x'), y = document.getElementById('y');
+            x.addEventListener('animationstart', e => seen.push('start:' + e.animationName));
+            x.addEventListener('animationend', e => seen.push('end:' + e.animationName));
+            y.addEventListener('transitionend', e => seen.push('transitionend:' + e.propertyName));
+            y.className = 't';
+        })()"#).unwrap();
+        rt.run_event_loop_for_duration(300).await.unwrap();
+        let seen = rt.evaluate("seen").unwrap();
+        assert_eq!(seen, serde_json::json!(["start:fade", "transitionend:opacity", "end:fade"]));
+    }
+
     #[test]
     fn custom_elements_can_store_form_references_without_changing_native_control_ownership() {
         let mut rt = setup_runtime(r#"<html><body>
@@ -25947,7 +26067,7 @@ mod tests {
     #[cfg(feature = "stealth")]
     #[tokio::test(flavor = "current_thread")]
     async fn stealth_same_origin_fetch_sends_origin_for_non_get_methods() {
-        let (mut rt, origin, requests) = raw_request_runtime(6);
+        let (rt, origin, requests) = raw_request_runtime(6);
         rt.set_stealth_client(std::sync::Arc::new(obscura_net::StealthHttpClient::new(
             std::sync::Arc::new(obscura_net::CookieJar::new()),
         )));

@@ -1639,6 +1639,12 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
         }
         "opacity" => style.opacity = value.trim().parse::<f32>().ok(),
         "animation" => apply_animation_shorthand(style, value),
+        "transition" => apply_transition_shorthand(style, value),
+        "transition-property" => {
+            style.transition_property = transition_list(value, |item| Some(item.to_ascii_lowercase()))
+        }
+        "transition-duration" => style.transition_duration = transition_list(value, transition_time),
+        "transition-delay" => style.transition_delay = transition_list(value, transition_time),
         "animation-name" => {
             let first = split_top_level(value, ',')
                 .into_iter()
@@ -2309,6 +2315,10 @@ pub fn supports_declaration(name: &str, value: &str) -> bool {
             | "animation-iteration-count"
             | "animation-direction"
             | "animation-play-state"
+            | "transition"
+            | "transition-property"
+            | "transition-duration"
+            | "transition-delay"
             | "z-index"
             | "clear"
             | "vertical-align"
@@ -3314,6 +3324,55 @@ fn apply_animation_shorthand(style: &mut LayoutStyle, value: &str) {
     }
     style.animation_name = name;
     style.animation_timing = timing;
+}
+
+/// A comma list mapped item by item; CSS-wide keywords reset it (None = the initial value).
+fn transition_list(value: &str, item: impl Fn(&str) -> Option<String>) -> Option<String> {
+    let value = value.trim();
+    if matches!(value.to_ascii_lowercase().as_str(), "" | "initial" | "inherit" | "unset" | "revert" | "revert-layer") {
+        return None;
+    }
+    let items: Option<Vec<String>> = split_top_level(value, ',').into_iter().map(|part| item(part.trim())).collect();
+    items.map(|items| items.join(", "))
+}
+
+/// A CSS time serialized the way Chrome's computed style does (`0.25s`).
+fn transition_time(value: &str) -> Option<String> {
+    let ms = parse_animation_time_ms(&value.to_ascii_lowercase())?;
+    Some(format!("{}s", ms / 1000.0))
+}
+
+fn apply_transition_shorthand(style: &mut crate::LayoutStyle, value: &str) {
+    let value = value.trim();
+    if matches!(value.to_ascii_lowercase().as_str(), "" | "initial" | "inherit" | "unset" | "revert" | "revert-layer" | "none") {
+        style.transition_property = None;
+        style.transition_duration = None;
+        style.transition_delay = None;
+        return;
+    }
+    let (mut properties, mut durations, mut delays) = (Vec::new(), Vec::new(), Vec::new());
+    for item in split_top_level(value, ',') {
+        let (mut property, mut times) = ("all".to_string(), Vec::new());
+        for token in split_ws_paren(item.trim()) {
+            let lower = token.to_ascii_lowercase();
+            if let Some(time) = transition_time(&lower) {
+                times.push(time);
+            } else if matches!(lower.as_str(), "linear" | "ease" | "ease-in" | "ease-out" | "ease-in-out" | "step-start" | "step-end")
+                || lower.starts_with("cubic-bezier(") || lower.starts_with("steps(") || lower.starts_with("linear(")
+                || lower == "normal" || lower == "allow-discrete"
+            {
+                continue;
+            } else {
+                property = lower;
+            }
+        }
+        properties.push(property);
+        durations.push(times.first().cloned().unwrap_or_else(|| "0s".into()));
+        delays.push(times.get(1).cloned().unwrap_or_else(|| "0s".into()));
+    }
+    style.transition_property = Some(properties.join(", "));
+    style.transition_duration = Some(durations.join(", "));
+    style.transition_delay = Some(delays.join(", "));
 }
 
 fn parse_animation_direction(value: &str) -> Option<crate::AnimationDirection> {
@@ -5426,6 +5485,55 @@ fn resolve_svg_presentation_color(value: &str, dark_scheme: bool) -> String {
 
 /// The remaining common CSS named colors (the hot ones from real sites) beyond
 /// the handful spelled out above.
+/// HTML's "rules for parsing a legacy colour value" (bgcolor, font color, ...): any string yields a
+/// colour, as in browsers, so mangled email markup like `bgcolor=3D"#f6f6f6"` still paints (#3df6f6).
+pub(crate) fn parse_legacy_color(value: &str) -> Option<[u8; 4]> {
+    let input = value.trim_matches(|c: char| c.is_ascii_whitespace());
+    if input.is_empty() || input.eq_ignore_ascii_case("transparent") {
+        return None;
+    }
+    if input.chars().all(|c| c.is_ascii_alphabetic()) {
+        if let Some(color) = parse_color(input).filter(|color| color[3] == 255) {
+            return Some(color);
+        }
+    }
+    let bytes = input.as_bytes();
+    if bytes.len() == 4 && bytes[0] == b'#' && bytes[1..].iter().all(u8::is_ascii_hexdigit) {
+        let digit = |b: u8| (b as char).to_digit(16).unwrap() as u8 * 17;
+        return Some([digit(bytes[1]), digit(bytes[2]), digit(bytes[3]), 255]);
+    }
+    let mut digits: String = input
+        .chars()
+        .flat_map(|c| if (c as u32) > 0xFFFF { vec!['0', '0'] } else { vec![c] })
+        .take(128)
+        .collect();
+    if digits.starts_with('#') {
+        digits.remove(0);
+    }
+    let mut digits: Vec<u8> = digits
+        .chars()
+        .map(|c| if c.is_ascii_hexdigit() { c as u8 } else { b'0' })
+        .collect();
+    while digits.is_empty() || digits.len() % 3 != 0 {
+        digits.push(b'0');
+    }
+    let mut length = digits.len() / 3;
+    let mut parts: Vec<&[u8]> = digits.chunks(length).collect();
+    if length > 8 {
+        parts = parts.iter().map(|part| &part[length - 8..]).collect();
+        length = 8;
+    }
+    while length > 2 && parts.iter().all(|part| part[0] == b'0') {
+        parts = parts.iter().map(|part| &part[1..]).collect();
+        length -= 1;
+    }
+    if length > 2 {
+        parts = parts.iter().map(|part| &part[..2]).collect();
+    }
+    let channel = |part: &[u8]| u8::from_str_radix(std::str::from_utf8(part).ok()?, 16).ok();
+    Some([channel(parts[0])?, channel(parts[1])?, channel(parts[2])?, 255])
+}
+
 fn named_color(v: &str) -> Option<[u8; 4]> {
     let rgb = match v {
         "darkblue" => [0, 0, 139],
@@ -11371,5 +11479,36 @@ mod tests {
     fn box_shadow_none_clears() {
         let s = compute_style("div", Some("box-shadow: none"));
         assert!(s.box_shadow.is_none());
+    }
+}
+
+#[cfg(test)]
+mod legacy_color_tests {
+    use super::parse_legacy_color;
+
+    #[test]
+    fn legacy_colors_follow_the_html_algorithm() {
+        assert_eq!(parse_legacy_color("chucknorris"), Some([0xc0, 0, 0, 255]));
+        assert_eq!(parse_legacy_color("3D\"#f6f6f6\""), Some([0x3d, 0xf6, 0xf6, 255]));
+        assert_eq!(parse_legacy_color("3D\"#6e84b5\""), Some([0x3d, 0x6e, 0xb5, 255]));
+        assert_eq!(parse_legacy_color("#abc"), Some([0xaa, 0xbb, 0xcc, 255]));
+        assert_eq!(parse_legacy_color(" #FF5400 "), Some([0xff, 0x54, 0, 255]));
+        assert_eq!(parse_legacy_color("Red"), Some([255, 0, 0, 255]));
+        assert_eq!(parse_legacy_color("transparent"), None);
+        assert_eq!(parse_legacy_color(""), None);
+    }
+}
+
+#[cfg(test)]
+mod transition_tests {
+    #[test]
+    fn transition_shorthand_and_longhands_serialize_like_chrome() {
+        let mut style = crate::LayoutStyle::default();
+        super::apply_inline(&mut style, "transition: opacity .25s .1s ease, transform 1s");
+        assert_eq!(style.transition_property.as_deref(), Some("opacity, transform"));
+        assert_eq!(style.transition_duration.as_deref(), Some("0.25s, 1s"));
+        assert_eq!(style.transition_delay.as_deref(), Some("0.1s, 0s"));
+        super::apply_inline(&mut style, "transition-duration: 300ms");
+        assert_eq!(style.transition_duration.as_deref(), Some("0.3s"));
     }
 }

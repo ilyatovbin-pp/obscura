@@ -97,6 +97,9 @@ mod image_capability_tests {
 mod paint;
 #[cfg(feature = "paint")]
 pub use tiny_skia::Pixmap;
+/// The raster library, for embedders that composite captures (child frames into a page).
+#[cfg(feature = "paint")]
+pub use tiny_skia;
 #[cfg(feature = "paint")]
 pub use paint::{
     image_intrinsic_dimensions, image_rgba8, paint_dom, paint_dom_scrolled,
@@ -1250,6 +1253,10 @@ pub struct LayoutStyle {
     /// (`inline::TextEngine` fills glyphs from the background; `paint` suppresses
     /// the box fill so the gradient does not paint as a rectangle).
     pub background_clip_text: bool,
+    /// The `background-clip: text` fill of the nearest ancestor that clips its background to its
+    /// text. Chrome paints that background through every descendant's transparent text too, not
+    /// only the element's own text nodes.
+    pub inherited_text_clip_fill: Option<(f32, Vec<([u8; 4], Option<f32>)>)>,
     /// `mask-image`/`-webkit-mask-image: url(...)`: the ubiquitous "colored,
     /// scalable icon" pattern (an SVG shape used as a stencil, tinted by
     /// `background-color`/`color` instead of carrying its own colors). Without
@@ -1496,6 +1503,11 @@ pub struct LayoutStyle {
     /// before author `!important`, matching the animation cascade origin.
     pub animation_name: Option<String>,
     pub animation_timing: AnimationTiming,
+    /// Computed `transition-property` / `-duration` / `-delay` lists, serialized like Chrome
+    /// (`opacity, transform`, `0.25s, 1s`). Exposed to script so transition events can be emulated.
+    pub transition_property: Option<String>,
+    pub transition_duration: Option<String>,
+    pub transition_delay: Option<String>,
     /// True when the selected keyframes contain at least one property this
     /// renderer can sample. Unsupported custom-property-only animations must
     /// not keep layout or screencast damage active forever.

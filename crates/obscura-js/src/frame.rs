@@ -102,10 +102,40 @@ impl FrameRealm {
             parent.share_security_token_with_realm(&context);
         }
 
+        // What Chrome gives a frame document under its default referrer policy
+        // (strict-origin-when-cross-origin): the embedding document's URL for a same-origin frame,
+        // its origin for a cross-origin one, nothing on an https -> http downgrade. Embeds such as
+        // Google's sign-in button check these before rendering.
+        let (parent_url, parent_ancestors) = match realms.borrow().by_frame_id(parent_frame_id) {
+            Some(creator) if parent_frame_id != 0 => {
+                let creator = creator.borrow();
+                (creator.url.clone(), creator.ancestor_origins.clone())
+            }
+            _ => (parent.document_url(), Vec::new()),
+        };
+        let referrer = match (url::Url::parse(&parent_url), url::Url::parse(url)) {
+            (Ok(from), Ok(to)) if from.origin().is_tuple() => {
+                if from.scheme() == "https" && to.scheme() == "http" {
+                    String::new()
+                } else if from.origin() == to.origin() {
+                    let mut from = from.clone();
+                    from.set_fragment(None);
+                    from.to_string()
+                } else {
+                    format!("{}/", from.origin().ascii_serialization())
+                }
+            }
+            _ => String::new(),
+        };
+        let mut ancestor_origins = vec![origin_of(&parent_url)];
+        ancestor_origins.extend(parent_ancestors);
+
         let mut state = ObscuraState::new();
         state.navigation_timing.record("domLoading");
         state.dom = Some(parse_html(html));
         state.url = url.to_string();
+        state.referrer = referrer;
+        state.ancestor_origins = ancestor_origins;
         state.frame_id = frame_id;
         state.parent_frame_id = parent_frame_id;
         state.scripting_enabled = scripting_enabled;
@@ -164,7 +194,9 @@ impl FrameRealm {
         }
         self.execute_script(
             parent,
-            "globalThis.__documentReadyState__ = 'interactive';\
+            "try { globalThis.__obscura_loadFrameStylesheets \
+                 && globalThis.__obscura_loadFrameStylesheets(); } catch (_) {}\
+             globalThis.__documentReadyState__ = 'interactive';\
              try { document.dispatchEvent(new Event('DOMContentLoaded', \
                  { bubbles: false, cancelable: false })); } catch (_) {}\
              try { window.dispatchEvent(new Event('DOMContentLoaded', \

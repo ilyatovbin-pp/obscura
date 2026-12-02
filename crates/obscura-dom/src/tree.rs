@@ -276,6 +276,9 @@ pub struct DomTree {
     // Only the last parser parent/child pair is cached; external tree changes
     // invalidate it rather than maintaining depths across DOM reparenting.
     pub(crate) parser_depth_cache: Cell<Option<(NodeId, usize, NodeId, usize)>>,
+    /// Custom elements the script realm has upgraded (custom element state "custom"). Everything
+    /// else with a valid custom element name is "undefined" for `:defined`.
+    defined_custom_elements: RefCell<std::collections::HashSet<NodeId>>,
 }
 
 /// Host-fetched author CSS kept outside the page-visible DOM.
@@ -351,6 +354,7 @@ impl DomTree {
             form_controls_cache: RefCell::new(HashMap::new()),
             form_cache_generation: Arc::new(AtomicU64::new(0)),
             form_cache_observers: RefCell::new(Vec::new()),
+            defined_custom_elements: RefCell::new(std::collections::HashSet::new()),
             inner: RefCell::new(DomTreeInner {
                 nodes: vec![Some(doc_node)],
                 free_list: Vec::new(),
@@ -2406,6 +2410,38 @@ fn collect_text_inner(inner: &DomTreeInner, node_id: NodeId, buf: &mut String) {
             }
         }
     }
+}
+
+impl DomTree {
+    /// Record that script upgraded this custom element, so `:defined` matches it.
+    pub fn mark_custom_element_defined(&self, node: NodeId) {
+        self.defined_custom_elements.borrow_mut().insert(node);
+    }
+
+    /// CSS `:defined`: every element except a not-yet-upgraded custom element.
+    pub fn is_defined_element(&self, node: NodeId) -> bool {
+        let custom_name = self
+            .with_node(node, |n| {
+                n.as_element().is_some_and(|name| {
+                    name.ns.as_ref() == "http://www.w3.org/1999/xhtml" && is_valid_custom_element_name(name.local.as_ref())
+                })
+            })
+            .unwrap_or(false);
+        !custom_name || self.defined_custom_elements.borrow().contains(&node)
+    }
+}
+
+/// HTML's valid custom element name: a lowercase ASCII letter, then a hyphen somewhere, and not one
+/// of the hyphenated names SVG/MathML already use.
+pub fn is_valid_custom_element_name(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_lowercase())
+        && name.contains('-')
+        && !name.chars().any(|c| c.is_ascii_uppercase())
+        && !matches!(
+            name,
+            "annotation-xml" | "color-profile" | "font-face" | "font-face-src" | "font-face-uri"
+                | "font-face-format" | "font-face-name" | "missing-glyph"
+        )
 }
 
 impl Default for DomTree {

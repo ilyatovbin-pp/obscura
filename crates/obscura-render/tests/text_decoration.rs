@@ -158,3 +158,34 @@ fn failed_images_paint_chrome_broken_image_icon() {
     assert_ne!(rgb(&bare, 1, 1), (255, 255, 255), "icon at the origin");
     assert_eq!(rgb(&bare, 20, 5), (255, 255, 255));
 }
+
+/// `background-clip: text` paints through descendants' transparent text too, also when the line
+/// holds images (the office.com hero: "<i>Work smarter</i> across <span>Microsoft 365</span> <img>").
+#[test]
+fn clip_text_background_paints_descendant_text() {
+    let painted = |html: &str| {
+        let tree = parse_html(&format!("<html><body style='margin:0;background:#fff'>{html}</body></html>"));
+        let pix = paint_dom(&tree, (320.0, 80.0), None).unwrap();
+        pix.pixels().iter().filter(|p| p.red() < 128 && p.green() < 128 && p.blue() < 128).count()
+    };
+    let style = "font:32px serif;background:linear-gradient(#000,#000);-webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent;color:transparent";
+    let nested = painted(&format!("<h1 style='margin:0;{style}'><i>MMMM</i><img src='x' width=1 height=1></h1>"));
+    let direct = painted(&format!("<h1 style='margin:0;{style}'>MMMM<img src='x' width=1 height=1></h1>"));
+    assert!(direct > 100, "direct text paints ({direct})");
+    assert!(nested > direct / 2, "descendant text paints too ({nested} vs {direct})");
+}
+
+/// An absolutely positioned pseudo honours its own opacity: Material's state layer (`::before`
+/// filled with the button color at opacity 0) must not paint a solid block over the button.
+#[test]
+fn transparent_pseudo_state_layer_does_not_paint() {
+    let blue = |opacity: &str| {
+        let css = format!("button{{position:relative;color:#0b57d0;background:none;border:0;font:16px serif}}\
+            .a button:not(.b)::before{{background-color:#0b57d0;content:\"\";opacity:{opacity};position:absolute;inset:-1px -5px;z-index:-1}}");
+        let tree = parse_html(&format!("<html><head><style>{css}</style></head><body style='margin:0;background:#fff'><div class=a><button>Forgot email?</button></div></body></html>"));
+        let pix = paint_dom(&tree, (200.0, 40.0), None).unwrap();
+        pix.pixels().iter().filter(|p| p.blue() > 150 && p.red() < 60).count()
+    };
+    assert!(blue("0") < 400, "only the text is blue ({})", blue("0"));
+    assert!(blue("1") > 1500, "an opaque layer still paints ({})", blue("1"));
+}

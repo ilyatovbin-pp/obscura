@@ -2467,6 +2467,37 @@ fn legacy_font_size_hint(value: &str) -> Option<&'static str> {
 
 /// Apply HTML presentational attributes at their cascade origin: above the UA
 /// defaults, but below every author stylesheet and style attribute.
+/// HTML's "rules for parsing non-negative integers": leading whitespace, an optional `+`, then the
+/// leading digits; anything after them is ignored (`3D"0"` is 3, as in browsers).
+fn html_nonnegative_integer(value: &str) -> Option<f32> {
+    let value = value.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let value = value.strip_prefix('+').unwrap_or(value);
+    let digits: String = value.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse::<f32>().ok()
+}
+
+/// HTML's "rules for parsing dimension values": leading digits (with an optional fraction), then
+/// `%` for a percentage; trailing garbage is ignored (`width=3D"600"` is 3px).
+fn html_dimension(value: &str) -> Option<String> {
+    let value = value.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let value = value.strip_prefix('+').unwrap_or(value);
+    let int: String = value.chars().take_while(char::is_ascii_digit).collect();
+    if int.is_empty() {
+        return None;
+    }
+    let rest = &value[int.len()..];
+    let mut number = int;
+    let mut tail = rest;
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let frac: String = after_dot.chars().take_while(char::is_ascii_digit).collect();
+        if !frac.is_empty() {
+            number = format!("{number}.{frac}");
+            tail = &after_dot[frac.len()..];
+        }
+    }
+    Some(if tail.starts_with('%') { format!("{number}%") } else { format!("{number}px") })
+}
+
 /// The `border` attribute of a `<table>`: an empty or non-numeric value means 1,
 /// `0` means none (HTML's table border presentational hint).
 fn table_border_attribute(node: &obscura_dom::tree::Node) -> Option<f32> {
@@ -2509,36 +2540,49 @@ fn apply_presentational_hints(node: &obscura_dom::tree::Node, style: &mut crate:
             _ => style.direction,
         };
     }
-    if let Some(color) = node.get_attribute("color") {
+    let legacy_color = |value: &str| {
+        crate::style::parse_legacy_color(value)
+            .map(|[r, g, b, _]| format!("#{r:02x}{g:02x}{b:02x}"))
+    };
+    if let Some(color) = node.get_attribute("color").and_then(legacy_color) {
         crate::style::apply_inline(style, &format!("color: {}", color));
     }
-    if let Some(bgcolor) = node.get_attribute("bgcolor") {
+    if let Some(bgcolor) = node.get_attribute("bgcolor").and_then(legacy_color) {
         crate::style::apply_inline(style, &format!("background-color: {}", bgcolor));
     }
-    if let Some(width) = node.get_attribute("width") {
-        if width.chars().all(|c| c.is_ascii_digit()) {
-            crate::style::apply_inline(style, &format!("width: {}px", width));
-        } else {
-            crate::style::apply_inline(style, &format!("width: {}", width));
-        }
+    if let Some(width) = node.get_attribute("width").and_then(html_dimension) {
+        crate::style::apply_inline(style, &format!("width: {}", width));
     }
     if let Some(align) = node.get_attribute("align") {
-        crate::style::apply_inline(style, &format!("text-align: {}", align));
+        let align = align.trim().to_ascii_lowercase();
+        match node.as_element().map(|element| element.local.as_ref()) {
+            // HTML maps align on a table to the table's own position, not its text:
+            // center -> auto inline margins, left/right -> float.
+            Some("table") => match align.as_str() {
+                "center" => crate::style::apply_inline(style, "margin-left: auto; margin-right: auto"),
+                "left" | "right" => crate::style::apply_inline(style, &format!("float: {align}")),
+                _ => {}
+            },
+            // On replaced content it floats the box or sets its vertical alignment.
+            Some("img" | "object" | "embed" | "iframe" | "input") => match align.as_str() {
+                "left" | "right" => crate::style::apply_inline(style, &format!("float: {align}")),
+                "top" | "middle" | "bottom" => {
+                    crate::style::apply_inline(style, &format!("vertical-align: {align}"))
+                }
+                "absmiddle" | "center" => crate::style::apply_inline(style, "vertical-align: middle"),
+                _ => {}
+            },
+            _ => crate::style::apply_inline(style, &format!("text-align: {}", align)),
+        }
     }
     if let Some(valign) = node.get_attribute("valign") {
         crate::style::apply_inline(style, &format!("vertical-align: {}", valign));
     }
-    if let Some(cellspacing) = node.get_attribute("cellspacing") {
-        if cellspacing.chars().all(|c| c.is_ascii_digit()) {
-            crate::style::apply_inline(style, &format!("border-spacing: {}px", cellspacing));
-        }
+    if let Some(cellspacing) = node.get_attribute("cellspacing").and_then(html_nonnegative_integer) {
+        crate::style::apply_inline(style, &format!("border-spacing: {}px", cellspacing));
     }
-    if let Some(height) = node.get_attribute("height") {
-        if height.chars().all(|c| c.is_ascii_digit()) {
-            crate::style::apply_inline(style, &format!("height: {}px", height));
-        } else {
-            crate::style::apply_inline(style, &format!("height: {}", height));
-        }
+    if let Some(height) = node.get_attribute("height").and_then(html_dimension) {
+        crate::style::apply_inline(style, &format!("height: {}", height));
     }
     if style.aspect_ratio.is_none() {
         let aw = node
@@ -2732,8 +2776,7 @@ fn cascade_node_style(
             if node.as_element().is_some_and(|elem| elem.local.as_ref() == "table") {
                 descendant_cell_padding = node
                     .get_attribute("cellpadding")
-                    .and_then(|value| value.trim().parse::<f32>().ok())
-                    .filter(|value| value.is_finite() && *value >= 0.0);
+                    .and_then(html_nonnegative_integer);
             }
         });
     } else if is_element {
@@ -2745,8 +2788,7 @@ fn cascade_node_style(
             // the outer table's value before reading the nested attribute.
             descendant_cell_padding = node
                 .get_attribute("cellpadding")
-                .and_then(|value| value.trim().parse::<f32>().ok())
-                .filter(|value| value.is_finite() && *value >= 0.0);
+                .and_then(html_nonnegative_integer);
         }
         let mut style = crate::style::ua_style(elem.local.as_ref());
         style.is_replaced_box = crate::inline::is_replaced(elem.local.as_ref());
@@ -4682,7 +4724,9 @@ impl NonGeometricStyleCache {
     pub fn supports(property: &str) -> bool {
         matches!(property, "display" | "float" | "clear" | "position" | "z-index"
             | "visibility" | "pointer-events" | "opacity" | "background-color"
-            | "background-origin" | "background-clip" | "color")
+            | "background-origin" | "background-clip" | "color"
+            | "animation-name" | "animation-duration" | "animation-delay" | "animation-iteration-count"
+            | "transition-property" | "transition-duration" | "transition-delay")
     }
 
     pub fn new(
@@ -5452,6 +5496,7 @@ fn layout_dom_once(
             is_table_box: bool,
             is_table_cell_box: bool,
             table_row_display: Option<crate::TableRowDisplay>,
+            text_clip_fill: Option<(f32, Vec<([u8; 4], Option<f32>)>)>,
             color: Option<[u8; 4]>,
             font_size: Option<f32>,
             font_weight: u16,
@@ -5516,6 +5561,7 @@ fn layout_dom_once(
                     is_table_box: false,
                     is_table_cell_box: false,
                     table_row_display: None,
+                    text_clip_fill: None,
                     color: None,
                     font_size: None,
                     font_weight: 400,
@@ -5852,6 +5898,19 @@ fn layout_dom_once(
                 match style.color {
                     Some(c) => inh.color = Some(c),
                     None => style.color = inh.color,
+                }
+                let transparent_text = style.color.is_some_and(|color| color[3] == 0);
+                let own_text_clip_fill = (style.background_clip_text && transparent_text)
+                    .then(|| match &style.background_gradient {
+                        Some(gradient) if gradient.1.len() >= 2 => Some(gradient.clone()),
+                        _ => style.background_color.filter(|c| c[3] != 0)
+                            .map(|bg| (180.0, vec![(bg, Some(0.0)), (bg, Some(1.0))])),
+                    })
+                    .flatten();
+                if own_text_clip_fill.is_some() {
+                    inh.text_clip_fill = own_text_clip_fill;
+                } else if transparent_text {
+                    style.inherited_text_clip_fill = inh.text_clip_fill.clone();
                 }
                 // Resolve a relative font-size against the PARENT (em/%) or
                 // ROOT (rem) font-size before inheriting it downward.
@@ -8593,8 +8652,8 @@ fn resolve_collapsed_table_borders(tree: &DomTree, styles: &mut HashMap<NodeId, 
         let mut placed: Vec<(NodeId, usize, usize, usize, usize)> = Vec::new();
         let span = |id: NodeId, name: &str| -> usize {
             tree.borrow_node(id)
-                .and_then(|n| n.get_attribute(name).and_then(|v| v.trim().parse::<usize>().ok()))
-                .unwrap_or(1)
+                .and_then(|n| n.get_attribute(name).and_then(html_nonnegative_integer))
+                .map_or(1, |span| span as usize)
                 .clamp(1, 1000)
         };
         for (r, &(row, _)) in rows.iter().enumerate() {
@@ -9926,7 +9985,9 @@ fn apply_table_row_geometry(
             .map(|style| {
                 (
                     table_spacing(style).1,
-                    matches!(style.height, crate::Dimension::Px(_)),
+                    // Any specified height (a `height:100%` page-centering table included) is
+                    // shared out to the rows from the table's laid-out height.
+                    !matches!(style.height, crate::Dimension::Auto),
                 )
             })
             .unwrap_or((0.0, false));
@@ -11284,10 +11345,9 @@ fn synthesize_row_rects(tree: &DomTree, styles: &HashMap<NodeId, crate::LayoutSt
             let spans_one_row = tree
                 .borrow_node(cell)
                 .and_then(|node| {
-                    node.get_attribute("rowspan")
-                        .and_then(|value| value.trim().parse::<usize>().ok())
+                    node.get_attribute("rowspan").and_then(html_nonnegative_integer)
                 })
-                .map_or(true, |span| span == 1);
+                .map_or(true, |span| span == 1.0);
             if spans_one_row {
                 block = Some(match block {
                     Some(a) => a.union(r),
@@ -12173,8 +12233,12 @@ fn build_table(
         // ordinary box construction preserves every child; partially taking
         // the dedicated path would silently discard direct text/non-cell
         // boxes once one real table cell made the build succeed.
+        // Absolutely positioned children are out of flow: they never join the table grid
+        // (the footer inside Microsoft's `display:table` page wrapper), and are laid out as
+        // positioned children of the table below.
         let ignorable = |child: NodeId| {
-            styles.get(&child).is_some_and(|style| style.display == crate::Display::None)
+            styles.get(&child).is_some_and(|style| style.display == crate::Display::None
+                || matches!(style.position, Some(taffy::Position::Absolute)))
                 || tree.with_node(child, |node| !node.is_element()
                     && css_blank(&tree.text_content(child))).unwrap_or(false)
         };
@@ -12227,13 +12291,11 @@ fn build_table(
 
     // Assign every cell a (row, column) with a rowspan-occupancy grid so a cell
     // that spans down pushes later rows' cells past the columns it still covers.
+    // colspan/rowspan use HTML's non-negative integer rules: leading digits, garbage ignored.
     let span_attr = |cid: NodeId, name: &str| -> usize {
         tree.borrow_node(cid)
-            .and_then(|n| {
-                n.get_attribute(name)
-                    .and_then(|v| v.trim().parse::<usize>().ok())
-            })
-            .unwrap_or(1)
+            .and_then(|n| n.get_attribute(name).and_then(html_nonnegative_integer))
+            .map_or(1, |span| span as usize)
     };
     let mut occupied: std::collections::HashSet<(usize, usize)> = std::collections::HashSet::new();
     let mut placed: Vec<(NodeId, usize, usize, usize, usize)> = Vec::new();
@@ -12331,6 +12393,11 @@ fn build_table(
             // grid area. Left in place, a `width:50%` cell would shrink to
             // half of its own already-halved track.
             cstyle.size.width = Dimension::auto();
+            // Likewise a cell's height is only a minimum for its ROW (the row
+            // geometry pass reads it from the computed style); the cell box
+            // stretches to the row, so taller content (a nested table in a
+            // `height=60` cell) grows the row instead of overflowing it.
+            cstyle.size.height = Dimension::auto();
             // Taffy's grid-item automatic minimum is an engine artifact here:
             // the table track has already collected the cell's min-content
             // contribution and owns final column sizing. Remove only the
@@ -12349,6 +12416,18 @@ fn build_table(
     }
     if children.is_empty() {
         return None;
+    }
+    let mut positioned_children = Vec::new();
+    if !native_html_table {
+        for child in rendered_children(tree, id) {
+            if styles.get(&child).is_some_and(|style| style.display != crate::Display::None
+                && matches!(style.position, Some(taffy::Position::Absolute)))
+            {
+                if let Some(node) = build(tree, child, taffy_tree, id_map, words, engine, ifc_items, styles) {
+                    positioned_children.push(node);
+                }
+            }
+        }
     }
 
     // Column sizing pre-pass: specified widths on `<col>` elements and on
@@ -12580,12 +12659,22 @@ fn build_table(
     if !matches!(style.width, crate::Dimension::Percent(_)) {
         tstyle.size.width = Dimension::auto();
     }
+    // A table's height is a minimum: rows never shrink below their content
+    // (a `height:11%` signature table still holds all its rows), and a
+    // taller specified height is shared out across the rows.
+    if tstyle.size.height != Dimension::auto() {
+        if tstyle.min_size.height == Dimension::auto() {
+            tstyle.min_size.height = tstyle.size.height;
+        }
+        tstyle.size.height = Dimension::auto();
+    }
     tstyle.grid_template_columns = (0..ncols).map(col).collect();
     tstyle.grid_template_rows = (0..nrows).map(row_track).collect();
     tstyle.gap = taffy::Size {
         width: length(horizontal_spacing),
         height: length(vertical_spacing),
     };
+    children.extend(positioned_children);
     let table_node = taffy_tree.new_with_children(tstyle, &children).ok()?;
     id_map.insert(table_node, id);
     ifc_items.table_rows.insert(table_node, row_min);

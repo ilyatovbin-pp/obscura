@@ -2877,6 +2877,21 @@ pub(crate) fn non_geometric_computed_style(style: &crate::LayoutStyle) -> HashMa
         .to_string(),
     );
     out.insert("opacity", css_number(style.opacity.unwrap_or(1.0)));
+    let seconds = |ms: f32| format!("{}s", ms / 1000.0);
+    out.insert("animation-name", style.animation_name.clone().unwrap_or_else(|| "none".into()));
+    out.insert("animation-duration", seconds(style.animation_timing.duration_ms));
+    out.insert("animation-delay", seconds(style.animation_timing.delay_ms));
+    out.insert(
+        "animation-iteration-count",
+        if style.animation_timing.iteration_count.is_infinite() {
+            "infinite".into()
+        } else {
+            css_number(style.animation_timing.iteration_count)
+        },
+    );
+    out.insert("transition-property", style.transition_property.clone().unwrap_or_else(|| "all".into()));
+    out.insert("transition-duration", style.transition_duration.clone().unwrap_or_else(|| "0s".into()));
+    out.insert("transition-delay", style.transition_delay.clone().unwrap_or_else(|| "0s".into()));
     out.insert(
         "background-color",
         css_color(style.background_color.unwrap_or([0, 0, 0, 0])),
@@ -5133,7 +5148,7 @@ fn paint_laid_dom_scrolled(
             },
             None => cull_rect,
         };
-        let box_rect = match Rect::from_xywh(
+        let _box_rect = match Rect::from_xywh(
             visible_rect.x,
             visible_rect.y,
             visible_rect.width,
@@ -10007,6 +10022,23 @@ fn paint_positioned_pseudo(
     if style.position != Some(taffy::Position::Absolute) {
         return;
     }
+    // A pseudo's own opacity: Material's hover/focus "state layer" is an absolutely positioned
+    // ::before filled with the button color at opacity 0, which painted as a solid block.
+    let opacity = style.opacity.unwrap_or(1.0).clamp(0.0, 1.0);
+    if opacity <= 0.0 {
+        return;
+    }
+    let faded;
+    let style = if opacity < 1.0 {
+        let mut copy = style.clone();
+        let fade = |color: [u8; 4]| [color[0], color[1], color[2], (color[3] as f32 * opacity).round() as u8];
+        copy.background_color = copy.background_color.map(fade);
+        copy.color = copy.color.map(fade);
+        faded = copy;
+        &faded
+    } else {
+        style
+    };
     let em = style.font_size.unwrap_or(16.0);
     let resolve = |dimension: crate::Dimension, basis: f32| match dimension.resolve(
         em,
